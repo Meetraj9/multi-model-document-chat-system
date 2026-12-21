@@ -8,6 +8,7 @@ ARG PACKAGE
 COPY pyproject.toml uv.lock ./
 COPY packages/core/pyproject.toml packages/core/
 COPY services/api/pyproject.toml services/api/
+COPY services/embedding/pyproject.toml services/embedding/
 COPY services/worker/pyproject.toml services/worker/
 RUN uv sync --frozen --no-dev --no-install-workspace --package ${PACKAGE}
 COPY packages packages
@@ -30,4 +31,10 @@ RUN apt-get update \
     && playwright install --with-deps --only-shell chromium \
     && rm -rf /var/lib/apt/lists/* \
     && install --directory --owner app /opt/models
+USER app
+
+FROM service AS embedding
+USER root
+ENV EMBEDDING_MODEL_DIR=/opt/models HF_HUB_DISABLE_TELEMETRY=1
+RUN install --directory --owner app /opt/models
 USER app

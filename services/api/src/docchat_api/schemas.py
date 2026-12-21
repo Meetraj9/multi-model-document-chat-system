@@ -1,11 +1,14 @@
 from datetime import datetime
+from typing import Annotated
 from uuid import UUID
 
+from docchat_core.chunks import ChunkKind
 from docchat_core.content import ElementContent, Region
 from docchat_core.documents import DocumentStatus, MediaType, PageMethod, PageStatus
 from docchat_core.issues import IssueKind, Severity
+from docchat_core.search import FoundPassage
 from docchat_core.tables import TableColumn, TableFlag, TablePlace, TableValue
-from pydantic import BaseModel, ConfigDict
+from pydantic import BaseModel, ConfigDict, Field, StringConstraints
 
 
 class ErrorDetail(BaseModel):
@@ -88,3 +91,14 @@ class ErrorResponse(BaseModel):
 class ReadinessResponse(BaseModel):
     ready: bool
     checks: dict[str, bool]
+
+
+class SearchRequest(BaseModel):
+    query: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=2_000)]
+    document_ids: list[UUID] | None = Field(default=None, max_length=1_000)
+    kinds: list[ChunkKind] | None = None
+    limit: int = Field(default=10, ge=1, le=50)
+
+
+class SearchResponse(BaseModel):
+    passages: list[FoundPassage]

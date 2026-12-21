@@ -2,14 +2,16 @@ from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 
 from docchat_core.database import create_engine, create_session_factory
+from docchat_core.embedding import EmbeddingClient
 from docchat_core.events import IngestionEvents
+from docchat_core.index import ChunkIndex
 from docchat_core.queue import create_broker
 from docchat_core.storage import FileStorage
 from fastapi import FastAPI
 from redis.asyncio import Redis
 
 from docchat_api.resources import Resources
-from docchat_api.routes import documents, health
+from docchat_api.routes import documents, health, search
 from docchat_api.settings import ApiSettings
 
 # Room for multipart boundaries and headers around a file of the maximum size.
@@ -28,17 +30,22 @@ def create_app(settings: ApiSettings | None = None) -> FastAPI:
             str(settings.redis_url), socket_timeout=settings.event_poll_seconds * 2
         )
         storage = FileStorage(settings.storage_url, settings.storage_timeout_seconds)
+        embedder = EmbeddingClient(settings.embedding_url, settings.embedding_timeout_seconds)
+        index = ChunkIndex.connect(settings, embedder)
         app.state.resources = Resources(
             settings=settings,
             sessions=create_session_factory(engine),
             storage=storage,
             broker=broker,
             events=IngestionEvents(redis),
+            index=index,
         )
         yield
         await broker.shutdown()
         await redis.aclose()
         await storage.close()
+        await index.close()
+        await embedder.close()
         await engine.dispose()
 
     app = FastAPI(
@@ -48,4 +55,5 @@ def create_app(settings: ApiSettings | None = None) -> FastAPI:
     )
     app.include_router(health.router)
     app.include_router(documents.router)
+    app.include_router(search.router)
     return app

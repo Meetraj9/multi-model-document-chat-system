@@ -73,14 +73,15 @@ MLflow receives traces from the workers, ai and mcp.
 
 ## 2. Checkpoints, retries and lost data
 
-Stages: `validate -> parse -> build tables -> chunk -> embed -> index`. Parsing is tracked per page, embedding per batch. Building tables covers the whole document in one step, because it needs neighbouring pages and takes little time, so it is simply run again after a failure.
+Stages: `validate -> parse -> build tables -> index`, where indexing chunks, embeds and stores. Parsing is tracked per page, indexing per batch. Building tables covers the whole document in one step, because it needs neighbouring pages and takes little time, so it is simply run again after a failure. Indexing resumes by itself: passages that already have a vector are not embedded again.
 
 - Each unit has a Postgres row with status, attempts, error, duration and tokens. Output is saved before the row is marked done.
 - A worker claims a page by changing its status in one statement, so a job delivered twice does the work once. Saving a page replaces its content in one transaction.
 - Rate limits and timeouts retry with backoff and respect `Retry-After`. Permanent errors fail that unit only, and the document becomes `completed_with_issues`.
 - A periodic sweep requeues units whose worker died, 15 minutes after their last update. Pages that were running are retried one at a time, in case one of them caused the crash, and are given up after three attempts.
 - The last page to finish completes the document. The check holds a lock on the document row, so it happens once.
-- Deleting a document removes its rows first and its files second. The sweep removes files left behind if the second step fails.
+- Deleting a document removes its rows first, its search points second and its files last. The sweep looks for files without a row, so an interrupted deletion is finished later.
+- If the embedding service is down, an upload waits in the indexing stage and is taken up again by the same sweep. After three attempts, at least 45 minutes, the document is marked failed. Search answers with "try again shortly".
 - A shared Redis limiter enforces each provider's request and token limits across all workers.
 
 **Split tables.** After parsing, the last table of a page is compared with the first of the next, using columns, headers, position and any text between them. A confident match is joined and keeps every page region. An uncertain match stays separate and is flagged. Tables on turned pages are never joined.
@@ -91,9 +92,9 @@ Stages: `validate -> parse -> build tables -> chunk -> embed -> index`. Parsing 
 
 | Level | Key | Saves |
 |---|---|---|
-| Document | SHA-256 of the file | everything |
+| Document | SHA-256 of the file | parsing, OCR, vision calls |
 | Page | SHA-256 of the rendered pixels and text, plus parser version | parsing, OCR, vision calls |
-| Chunk | SHA-256 of the embedded text, plus embedding model | embedding |
+| Chunk | SHA-256 of the embedded text, within the model's collection | embedding |
 
 The page key uses rendered content because signing or re-saving a PDF can change file bytes without changing what a page shows. A changed page can also affect a table that continues onto its neighbours, so tables are always built again from the parsed pages, without parsing them again.
 
@@ -105,13 +106,18 @@ Measured on a 16-page document: 31.6 s for the first upload, 0.4 s for the same 
 
 ## 4. Chunking and storage: hybrid
 
-**Chunks** follow document structure and never cross a page, so each has one precise citation. Each carries its heading path, page, element regions and neighbour ids. Whole-page chunks would mix topics and blur citations.
+**Chunks** follow document structure and never cross a page, so each has one precise citation. Each holds up to 512 tokens and carries its heading path, page and element regions. Its neighbours are the chunks at the next positions in the document. Whole-page chunks would mix topics and blur citations.
+
+- A heading starts a new chunk only once the current one has 128 tokens, so short sections stay together.
+- Text is cut between sentences. A single sentence above the limit is cut evenly; nothing is dropped.
+- Running headers and footers are not searchable, because they would match on every page. They remain in the page content.
+- The text lives in Postgres. Qdrant holds only vectors and the fields needed for filtering.
 
 **Tables** are stored once and used three ways:
 
 1. **Parquet in file storage:** one file per table and one row per cell, holding the original text, the parsed number, unit, section, page and position. One row per cell gives every table the same schema and lets each value be cited on its own; queries turn it into columns.
 2. **One shared Postgres catalog:** a row per table with document, title, pages, columns, units, scale and quality flags.
-3. **A searchable card in Qdrant:** title, headers, row labels and units, with the `table_id`.
+3. **A searchable card in Qdrant:** title, headers, units, row labels and worded cells, with the `table_id`. Numbers are left out, because they are queried, not searched for. A long table gets several cards, each repeating its title and headers.
 
 The agent finds the card, then queries the Parquet file by `table_id`. Markdown is generated only when the model needs to read a table.
 
@@ -173,13 +179,42 @@ Latency rises once queries outnumber CPU cores, so each replica runs at most 8 a
 
 - One collection for all users. `user_id` is a keyword index with `is_tenant: true`, which stores each user's points together. Qdrant advises against one collection per tenant.
 - `m: 0` and `payload_m: 16` build search graphs per user instead of one global graph, so search cost follows a user's own data more than total size.
-- Dense search first. Sparse vectors are kept as an option for exact terms such as part numbers or clause references, with term statistics limited to the user's data through Qdrant's `idf` filter. They are **not** merged with equal weight by default, because that made results worse in our test (section 10). A reranker or lower sparse weight must beat dense-only search on the eval set first.
-- Payload indexes on `document_id`, element type, and extracted metadata, stored as open name and value pairs rather than fields for one kind of document.
+- Search combines meaning (BGE-M3 vectors) and keywords (BM25, computed inside Qdrant, so no extra service). Each search supplies 50 candidates, merged by reciprocal rank fusion with keywords at half weight. How rare a word is counts only within the user's own passages.
+- The collection is named after the embedding model that filled it, so vectors of two models never mix. To change the model, a second embedding service runs beside the first, `python -m docchat_worker.reindex` fills the new collection from stored text, and then the API and workers are pointed at it.
+- Ownership is checked twice: as a filter in Qdrant, and again in Postgres when the passages are loaded.
+- Payload indexes on `document_id`, `kind` (text, table or figure) and `content_key`, which finds the stored vector of an equal text.
 - `qdrant-client` directly instead of `langchain-qdrant`, because we need control of tenant indexes, term statistics and shard keys.
 
 **Growth path:** one node, then more shards and replicas, then tiered multitenancy (Qdrant 1.16+), where a large user moves to a dedicated shard and small users share one.
 
-**Benchmark:** p50 and p95 latency at 10k, 100k and 500k points, with one and many users, with and without the tenant index.
+**How the setup was chosen.** 69 questions with known pages over six documents (499 pages, 1,456 chunks): a company filing, a web page, public guidance, a technical handbook, a research paper and scanned forms. The 17 questions on scanned forms were held out from tuning. A further 40 searches were for codes, such as part and section numbers, picked from the documents by pattern. Figures are the share with a right page in the top 1, 5 and 10.
+
+| Setup | Tuning (52) | Held out (17) | Codes (40) |
+|---|---|---|---|
+| Meaning only | 79 / 100 / 100% | 88 / 94 / 94% | 25 / 45 / 47% |
+| BM25 only | 60 / 87 / 90% | 88 / 88 / 88% | 65 / 88 / 93% |
+| BGE-M3's own sparse vectors only | 63 / 87 / 94% | 53 / 71 / 71% | not run |
+| **Meaning with BM25 at half weight** | 81 / 100 / 100% | 88 / 100 / 100% | 35 / 88 / 93% |
+
+- On ordinary questions the keyword half changes little. It earns its place on exact codes, where meaning alone misses more than half.
+- **No reranker.** `bge-reranker-v2-m3` (8-bit), reordering the top 10 of the meaning-only search, moved the tuning questions from 79 to 83% at rank 1 and from 100 to 98% in the top 5, and left the held-out ones unchanged. It took 3.5 s per search (p95 4.5 s) and 1.1 GB of memory on the CPU. The agent reads several passages, so the first rank matters less than the top 5.
+- Through the running API the chosen setup gave 77 / 100 / 100% on the tuning questions and 88 / 100 / 100% on the held-out ones, with p50 40 ms and p95 105 ms including embedding the question. `evals/retrieval/run.py` repeats this.
+- **Several years of one company are harder.** Three more annual reports were added (nine documents, 805 pages) without changing any setting. The questions above kept 100% in the top 5; rank 1 on the tuning questions went from 77 to 75%, partly because some were reworded to name their year. Of 24 new questions on several years, searched as one query, 75% had all their evidence in the top 5 and 88% in the top 10.
+- The misses have one cause: the reports are nearly the same text, and one query cannot ask for several facts from several files. In a check of 14 such facts, naming the year in the query put 9 in the top 5; searching only that year's document put all 14 there. The agent therefore searches once per fact and picks the document first (section 8).
+- The sets are small: one question is 2 points on the tuning set and 6 on the held-out one, so small differences between setups are noise.
+- **Known limits:** the keyword half reduces words to their stem by English rules, so other languages rely more on meaning. A heading that the parser misses leaves the previous heading on the passages that follow.
+
+**Speed.** The application's own search query, with generated vectors and real text, against one Qdrant limited to 512 MB on the 8 GB laptop. Embedding the question is not included. The index returned the same top 10 as an exact search in every case.
+
+| Passages | Users | p50 / p95, one at a time | p50 / p95, 10 at once |
+|---|---|---|---|
+| 10,000 | 10 | 11 / 13 ms | 48 / 68 ms |
+| 100,000 | 100 | 12 / 19 ms | 54 / 88 ms |
+| 100,000, with one graph over all users as well | 100 | 12 / 18 ms | 54 / 88 ms |
+| 100,000 | 1 | 17 / 20 ms | 71 / 102 ms |
+
+- With 1,000 passages per user, per-user graphs were no faster than adding a global one. Qdrant used 202 MB instead of 323 MB afterwards.
+- 512 MB is not enough for 500,000 passages: Qdrant ran out of memory during the bulk load. Search speed at that size was not measured, and neither was the memory it needs. Raise the limit before growing past 100,000.
 
 ## 7. Queue, events and files
 
@@ -191,7 +226,7 @@ Latency rises once queries outnumber CPU cores, so each replica runs at most 8 a
 
 LangChain `create_agent` on LangGraph, with `AsyncPostgresSaver`, conversation summarisation and a cap on model calls per turn. `ai` holds no conversation in memory, so any replica can serve any chat. One run at a time per conversation.
 
-Tools: search documents, get page, find tables, query tables, create chart.
+Tools: list documents, search documents, get page, find tables, query tables, create chart. A question about several documents or periods is split into one search per fact, each limited to the document that holds it (measured in section 6).
 
 **Citation verification**
 
@@ -235,9 +270,9 @@ Measured on the 150 open FinanceBench questions, searching their 168 evidence pa
 | Time per question | 52 ms | 25 ms |
 | Peak memory | 1.4 GB | 0.75 GB |
 
-BGE-M3 ranks slightly better, is multilingual, and can also produce its own sparse vectors. The quality gap is small and may be partly noise. Its extra cost is modest because parsing takes about 3 s per page and embedding about 1 s. Nomic remains the fallback if memory is the limit. The BM25 figures use untuned settings on whole pages, so sparse search is retested on real chunks.
+BGE-M3 ranks slightly better, is multilingual, and can also produce its own sparse vectors. The quality gap is small and may be partly noise. Its extra cost is modest because parsing takes about 3 s per page and embedding about 1 s. Nomic remains the fallback if memory is the limit. The BM25 figures here use untuned settings on whole pages; section 6 has the comparison on real chunks.
 
-Both workers and `mcp` need embeddings. They call one shared embedding service so the model is loaded once.
+Workers and everything that searches need embeddings. They call one shared embedding service, so the model is loaded once. It also counts tokens, so only this service knows the model. A text above its limit is refused instead of being cut silently.
 
 **LLM: GPT-6 Luna** ($0.10 in / $0.50 out per 1M tokens), which supports structured outputs, tools, streaming and image input. At an assumed 40K input and 2K output tokens, a question costs about $0.005.
 

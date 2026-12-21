@@ -217,3 +217,39 @@ async def test_other_users_cannot_reach_any_document_route(client: AsyncClient) 
     assert (await client.post(f"{url}/retry", headers=other)).status_code == 404
     assert (await client.delete(url, headers=other)).status_code == 404
     assert (await client.get(url)).status_code == 200
+
+
+def html_bytes(*paragraphs: str) -> bytes:
+    return f"<!doctype html><html>{''.join(f'<p>{p}</p>' for p in paragraphs)}</html>".encode()
+
+
+async def test_a_question_finds_the_passage_that_answers_it(client: AsyncClient) -> None:
+    pump = await upload_and_wait(
+        client, html_bytes("The pump must be oiled every ninety days."), "pump.html"
+    )
+    await upload_and_wait(client, html_bytes("Lunch is served in the garden."), "lunch.html")
+    query = {"query": "How often does the machine need lubrication?"}
+    response = await client.post("/search", json=query)
+    assert response.status_code == 200, response.text
+    best = response.json()["passages"][0]
+    assert (best["document_id"], best["page"]) == (pump["id"], 1)
+    assert "ninety days" in best["text"]
+    assert best["regions"]
+
+    other = {"X-User-Id": f"user-{uuid4()}"}
+    named = {**query, "document_ids": [pump["id"]]}
+    for body in (query, named):
+        assert (await client.post("/search", json=body, headers=other)).json() == {"passages": []}
+
+    assert (await client.delete(f"/documents/{pump['id']}")).status_code == 204
+    assert (await client.post("/search", json=named)).json() == {"passages": []}
+
+
+@pytest.mark.parametrize("body", [{}, {"query": "  "}, {"query": "a", "limit": 0}])
+async def test_an_invalid_search_is_refused(client: AsyncClient, body: dict[str, Any]) -> None:
+    assert (await client.post("/search", json=body)).status_code == 422
+
+
+async def test_search_needs_an_identity() -> None:
+    async with AsyncClient(base_url=API_URL) as anonymous:
+        assert (await anonymous.post("/search", json={"query": "a"})).status_code == 401

@@ -29,14 +29,16 @@ from docchat_core.documents import (
     table_values_key,
 )
 from docchat_core.events import DocumentEvent, IngestionEvents, PageEvent
+from docchat_core.index import ChunkIndex
 from docchat_core.issues import Issue, Severity
-from docchat_core.queue import enqueue_document, enqueue_pages, enqueue_tables
+from docchat_core.queue import enqueue_document, enqueue_indexing, enqueue_pages, enqueue_tables
 from docchat_core.storage import FileStorage
 from docchat_core.tables import write_table
-from sqlalchemy import case, delete, func, select, update
+from sqlalchemy import case, delete, exists, func, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 from taskiq import AsyncBroker
 
+from docchat_worker.indexing import DocumentIndexer
 from docchat_worker.inspection import DocumentRejectedError, count_pages
 from docchat_worker.parsing import PageParser, ParsedPage
 from docchat_worker.quality import check_pages
@@ -63,6 +65,8 @@ class Ingestion:
     parser: PageParser
     executor: Executor
     reuse: PageReuse
+    indexer: DocumentIndexer
+    index: ChunkIndex
 
     async def process_document(self, document_id: UUID) -> None:
         document = await self._claim_document(document_id)
@@ -74,6 +78,8 @@ class Ingestion:
             status = await session.scalar(select(Document.status).where(Document.id == document_id))
         if status is DocumentStatus.BUILDING_TABLES:
             await enqueue_tables(self.broker, document_id)
+        elif status is DocumentStatus.INDEXING:
+            await enqueue_indexing(self.broker, document_id)
 
     async def parse_pages(self, document_id: UUID, numbers: list[int]) -> None:
         claimed = await self._claim_pages(document_id, numbers)
@@ -103,7 +109,7 @@ class Ingestion:
         await self._continue(document_id, saved)
 
     async def build_tables(self, document_id: UUID) -> None:
-        document = await self._claim_tables(document_id)
+        document = await self._claim_stage(document_id, DocumentStatus.BUILDING_TABLES)
         if document is None:
             logger.info("Skipping tables of %s: already handled", document_id)
             return
@@ -121,14 +127,29 @@ class Ingestion:
         outcome = await self._save_tables(document_id, pages, tables, issues)
         await self._continue(document_id, outcome)
 
+    async def index_document(self, document_id: UUID) -> None:
+        document = await self._claim_stage(document_id, DocumentStatus.INDEXING)
+        if document is None:
+            logger.info("Skipping indexing of %s: already handled", document_id)
+            return
+        await self.indexer.index_document(document)
+        await self._continue(document_id, await self._finish_indexing(document_id))
+
     async def _continue(self, document_id: UUID, outcome: Document | Deleted | None) -> None:
         """Acts on a stage's result: the document if its status changed, None if it did not."""
         if isinstance(outcome, Deleted):
-            await self.storage.delete_folder(document_prefix(document_id))
+            await self._delete_content(document_id)
         elif outcome is not None:
             await self._publish_document(outcome)
             if outcome.status is DocumentStatus.BUILDING_TABLES:
                 await enqueue_tables(self.broker, document_id)
+            elif outcome.status is DocumentStatus.INDEXING:
+                await enqueue_indexing(self.broker, document_id)
+
+    async def _delete_content(self, document_id: UUID) -> None:
+        # The files go last: they are what the sweep looks for if this is interrupted.
+        await self.index.remove_document(document_id)
+        await self.storage.delete_folder(document_prefix(document_id))
 
     async def release_stale_work(self) -> None:
         document_ids = await self._release_stale_documents() | await self._release_stale_pages()
@@ -149,7 +170,7 @@ class Ingestion:
                 known = await session.scalars(select(Document.id).where(Document.id.in_(old)))
                 orphans = old - set(known)
             for document_id in orphans:
-                await self.storage.delete_folder(document_prefix(document_id))
+                await self._delete_content(document_id)
             deleted += len(orphans)
         return deleted
 
@@ -311,13 +332,11 @@ class Ingestion:
             )
         return document if finished else None
 
-    async def _claim_tables(self, document_id: UUID) -> Document | None:
+    async def _claim_stage(self, document_id: UUID, stage: DocumentStatus) -> Document | None:
         async with self.sessions.begin() as session:
             document: Document | None = await session.scalar(
                 update(Document)
-                .where(
-                    Document.id == document_id, Document.status == DocumentStatus.BUILDING_TABLES
-                )
+                .where(Document.id == document_id, Document.status == stage)
                 .values(attempts=Document.attempts + 1)
                 .returning(Document)
             )
@@ -385,10 +404,29 @@ class Ingestion:
                 document.status = DocumentStatus.FAILED
                 document.error_code = "no_readable_pages"
                 document.error_message = "None of the pages could be read."
-            elif any(issue.severity is not Severity.INFO for issue in issues):
-                document.status = DocumentStatus.COMPLETED_WITH_ISSUES
             else:
-                document.status = DocumentStatus.COMPLETED
+                document.status = DocumentStatus.INDEXING
+                document.attempts = 0
+        return document
+
+    async def _finish_indexing(self, document_id: UUID) -> Document | Deleted | None:
+        async with self.sessions.begin() as session:
+            document = await _lock_document(session, document_id)
+            if document is None:
+                return Deleted()
+            if document.status is not DocumentStatus.INDEXING:
+                return None
+            has_issues = await session.scalar(
+                select(
+                    exists().where(
+                        DocumentIssue.document_id == document_id,
+                        DocumentIssue.severity != Severity.INFO,
+                    )
+                )
+            )
+            document.status = (
+                DocumentStatus.COMPLETED_WITH_ISSUES if has_issues else DocumentStatus.COMPLETED
+            )
         return document
 
     async def _release_stale_documents(self) -> set[UUID]:
@@ -403,6 +441,7 @@ class Ingestion:
                                 DocumentStatus.UPLOADED,
                                 DocumentStatus.INSPECTING,
                                 DocumentStatus.BUILDING_TABLES,
+                                DocumentStatus.INDEXING,
                             ]
                         ),
                         Document.updated_at < func.now() - self.settings.stale_after,
@@ -411,10 +450,10 @@ class Ingestion:
                         status=case(
                             (exhausted, DocumentStatus.FAILED.value),
                             (
-                                Document.status == DocumentStatus.BUILDING_TABLES,
-                                DocumentStatus.BUILDING_TABLES.value,
+                                Document.status == DocumentStatus.INSPECTING,
+                                DocumentStatus.UPLOADED.value,
                             ),
-                            else_=DocumentStatus.UPLOADED.value,
+                            else_=Document.status,
                         ),
                         error_code=case((exhausted, "processing_failed"), else_=None),
                         error_message=case(

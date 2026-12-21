@@ -9,7 +9,7 @@ Phases 1 to 6 form the **baseline**: upload a document, ask a question, get a ve
 | 1 | Foundation | A file can be uploaded, queued and inspected by a worker | Done |
 | 2 | Parsing | Every page is parsed, tracked and retried on its own | Done |
 | 3 | Tables and quality | Tables are queryable, problems are flagged, repeat work is skipped | Done |
-| 4 | Retrieval | A question finds the right passages and tables | |
+| 4 | Retrieval | A question finds the right passages and tables | Done |
 | 5 | Cited answers | Streaming, verified answers across documents, or a refusal | |
 | 6 | Evaluation | Automated pass/fail report. **Baseline complete** | |
 | 7 | Backend additions | Guardrail, charts, limits, better handling of poor scans and figures | |
@@ -175,8 +175,8 @@ compose.yaml
 
 **Build**
 
-1. Embedding service with BGE-M3: one endpoint, batched, model name from settings.
-2. Chunking by structure within a page, with a token limit, heading path and neighbour ids. Table cards and figure captions are separate points.
+1. Embedding service with BGE-M3: embeds texts in batches and counts their tokens. Model name from settings.
+2. Chunking by structure within a page, with a token limit, heading path and position, so neighbours can be found. Table cards and figure captions are separate points.
 3. Reuse at chunk level for unchanged text.
 4. Qdrant collection as in `ARCHITECTURE.md` section 6: tenant index, per-user graphs, payload indexes for document and element kind.
 5. Deterministic point ids, so indexing twice does not duplicate.
@@ -197,7 +197,7 @@ compose.yaml
 
 - The comparison is written up and the chosen setup justified by numbers
 - A test shows that no query returns another user's content
-- p50 and p95 latency are recorded at 10k, 100k and 500k points
+- p50 and p95 latency are recorded at 10k and 100k points. Larger sizes are measured in phase 10
 
 ---
 
@@ -209,7 +209,8 @@ compose.yaml
 
 1. `ai` service: LangChain `create_agent`, Postgres checkpointer, conversation summarisation, a cap on model calls per turn.
 2. Tools, as plain typed functions so phase 8 can expose them through MCP unchanged:
-   - `search_documents`: passages and table cards
+   - `list_documents`: the user's documents with title and pages, so the right one can be chosen
+   - `search_documents`: passages and table cards, optionally only in chosen documents
    - `get_page`: a page's content
    - `describe_table`: columns, units, sample rows
    - `query_tables`: one read-only SQL statement on named tables, through DuckDB
@@ -248,8 +249,8 @@ compose.yaml
 
 **Build**
 
-1. Corpus of 10 to 15 documents. Candidate kinds: company filings, technical manuals, public-sector or compliance reports, research papers, scanned forms (DocVQA), and HTML pages. Sources and licences are listed.
-2. At least 30 questions, more than the 10 required: exact table values, calculations, cross-document comparison, narrative, multi-turn follow-ups, and unanswerable. Split into development and held-out.
+1. Corpus of 10 to 15 documents. Candidate kinds: company filings, technical manuals, public-sector or compliance reports, research papers, scanned forms (DocVQA), and HTML pages. Sources and licences are listed. The four annual reports of one company from different years, plus the HTML filing, count as filings, so the corpus needs at least 13 documents to keep that kind within 40%.
+2. At least 30 questions, more than the 10 required: exact table values, calculations, cross-document comparison, narrative, multi-turn follow-ups, and unanswerable. Split into development and held-out. `evals/answers/questions.json` already holds 28 on several years of one company, with expected values and source pages; the rest cover the other kinds of document.
 3. Deterministic checks: expected value within tolerance, expected page cited, refusal when expected, no refusal when not.
 4. Judges for groundedness and completeness only, spot-checked against a person's reading.
 5. MLflow dataset and runs, one command to run, non-zero exit code on failure.

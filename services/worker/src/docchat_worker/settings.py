@@ -19,6 +19,11 @@ class WorkerSettings(CoreSettings):
     page_image_scale: float = 2.0
     blank_page_max_ink_ratio: float = 0.00002
 
+    chunk_max_tokens: int = 512
+    # A heading starts a new chunk only if the current one has at least this many tokens.
+    chunk_min_tokens: int = 128
+    index_batch_size: int = 16
+
     # Pages below these are reported as doubtful.
     min_ocr_confidence: float = 0.8
     min_text_coverage: float = 0.9

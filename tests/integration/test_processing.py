@@ -23,10 +23,14 @@ from docchat_core.documents import (
     PageStatus,
     document_prefix,
 )
+from docchat_core.embedding import EmbeddingClient, EmbeddingError, EmbeddingsResponse
 from docchat_core.events import DocumentEvent, IngestionEvents
+from docchat_core.index import ChunkIndex
 from docchat_core.queue import TaskName
+from docchat_core.search import search_passages
 from docchat_core.settings import CoreSettings
 from docchat_core.storage import FileStorage, Folder, StorageError
+from docchat_worker.indexing import DocumentIndexer
 from docchat_worker.ingestion import Deleted, Ingestion
 from docchat_worker.parsing import PageParser, PagePreview, ParsedPage
 from docchat_worker.reuse import PageReuse
@@ -36,6 +40,8 @@ from redis.asyncio import Redis
 from sqlalchemy import delete, select, update
 from taskiq import InMemoryBroker
 from taskiq.message import BrokerMessage
+
+from .stubs import StubEmbedder
 
 
 class RecordingBroker(InMemoryBroker):
@@ -140,9 +146,12 @@ async def ingestion(
     broker: RecordingBroker,
     parser: StubParser,
     executor: ThreadPoolExecutor,
+    embedder: StubEmbedder,
+    index: ChunkIndex,
 ) -> AsyncIterator[Ingestion]:
+    settings = WorkerSettings(page_batch_size=2, max_attempts=3, index_batch_size=2)
     yield Ingestion(
-        settings=WorkerSettings(page_batch_size=2, max_attempts=3),
+        settings=settings,
         sessions=sessions,
         storage=storage,
         events=events,
@@ -150,6 +159,10 @@ async def ingestion(
         parser=cast(PageParser, parser),
         executor=executor,
         reuse=PageReuse(sessions, storage),
+        indexer=DocumentIndexer(
+            settings, sessions, storage, cast(EmbeddingClient, embedder), index
+        ),
+        index=index,
     )
     async with sessions.begin() as session:
         ids = list(await session.scalars(delete(Document).returning(Document.id)))
@@ -193,6 +206,7 @@ async def process(ingestion: Ingestion, document_id: UUID) -> None:
     for batch in broker.take_page_batches():
         await ingestion.parse_pages(document_id, batch)
     await ingestion.build_tables(document_id)
+    await ingestion.index_document(document_id)
 
 
 async def load(ingestion: Ingestion, document_id: UUID) -> tuple[Document, list[Page]]:
@@ -222,7 +236,10 @@ async def test_a_document_is_parsed_in_batches_and_completed_once(
     # Every batch is delivered twice and all of them finish together.
     await asyncio.gather(*(ingestion.parse_pages(document_id, batch) for batch in batches * 2))
     assert [job.task_name for job in broker.jobs] == [TaskName.BUILD_TABLES]
+    broker.jobs.clear()
     await asyncio.gather(*(ingestion.build_tables(document_id) for _ in range(2)))
+    assert [job.task_name for job in broker.jobs] == [TaskName.INDEX_DOCUMENT]
+    await asyncio.gather(*(ingestion.index_document(document_id) for _ in range(2)))
 
     document, pages = await load(ingestion, document_id)
     assert document.status is DocumentStatus.COMPLETED
@@ -261,6 +278,7 @@ async def test_only_unfinished_pages_are_parsed_again_after_a_crash(
     for batch in batches:
         await ingestion.parse_pages(document_id, batch)
     await ingestion.build_tables(document_id)
+    await ingestion.index_document(document_id)
 
     document, pages = await load(ingestion, document_id)
     assert document.status is DocumentStatus.COMPLETED
@@ -279,6 +297,7 @@ async def test_a_page_that_keeps_killing_the_worker_is_given_up(
         await make_stale(ingestion)
         await ingestion.release_stale_work()
     await ingestion.build_tables(document_id)
+    await ingestion.index_document(document_id)
 
     document, pages = await load(ingestion, document_id)
     assert document.status is DocumentStatus.COMPLETED_WITH_ISSUES
@@ -293,6 +312,7 @@ async def test_a_bad_page_is_named_and_the_rest_are_kept(
     await ingestion.process_document(document_id)
     await ingestion.parse_pages(document_id, [1, 2])
     await ingestion.build_tables(document_id)
+    await ingestion.index_document(document_id)
 
     document, pages = await load(ingestion, document_id)
     assert document.status is DocumentStatus.COMPLETED_WITH_ISSUES
@@ -307,6 +327,7 @@ async def test_a_document_without_readable_pages_fails(
     await ingestion.process_document(document_id)
     await ingestion.parse_pages(document_id, [1])
     await ingestion.build_tables(document_id)
+    await ingestion.index_document(document_id)
     document, _ = await load(ingestion, document_id)
     assert (document.status, document.error_code) == (DocumentStatus.FAILED, "no_readable_pages")
 
@@ -319,6 +340,7 @@ async def test_html_becomes_as_many_pages_as_it_renders_to(
     await ingestion.process_document(document_id)
     await ingestion.parse_pages(document_id, [1])
     await ingestion.build_tables(document_id)
+    await ingestion.index_document(document_id)
     document, pages = await load(ingestion, document_id)
     assert (document.status, document.page_count) == (DocumentStatus.COMPLETED, 3)
     assert [page.number for page in pages] == [1, 2, 3]
@@ -446,6 +468,22 @@ async def test_the_same_file_from_another_user_is_not_parsed_again(
         assert len(list(elements)) == 3
 
 
+@pytest.mark.parametrize("media_type", [MediaType.PDF, MediaType.HTML])
+async def test_a_file_that_is_still_being_indexed_is_reused(
+    ingestion: Ingestion, parser: StubParser, embedder: StubEmbedder, media_type: MediaType
+) -> None:
+    embedder.is_down = True
+    first = await add_document(ingestion, media_type=media_type, sha256="4" * 64)
+    with pytest.raises(EmbeddingError):
+        await process(ingestion, first)
+    embedder.is_down = False
+    parser.parsed.clear()
+    second = await add_document(ingestion, media_type=media_type, owner="b", sha256="4" * 64)
+    await process(ingestion, second)
+    assert parser.parsed == []
+    assert all(page.reused for page in (await load(ingestion, second))[1])
+
+
 async def test_only_a_changed_page_is_parsed_again(
     ingestion: Ingestion, parser: StubParser
 ) -> None:
@@ -481,3 +519,127 @@ async def test_pages_whose_image_is_gone_are_parsed_instead_of_reused(
     await process(ingestion, second)
     assert parser.parsed == [1]
     assert (await load(ingestion, second))[0].status is DocumentStatus.COMPLETED
+
+
+async def search(ingestion: Ingestion, query: str, owner: str = "owner") -> list[tuple[str, int]]:
+    passages = await search_passages(
+        ingestion.sessions, ingestion.index, user_id=owner, query=query, limit=10
+    )
+    return [(passage.text, passage.page) for passage in passages]
+
+
+async def test_a_processed_document_can_be_searched_by_its_owner(ingestion: Ingestion) -> None:
+    await process(ingestion, await add_document(ingestion, pages=5))
+    assert (await search(ingestion, "page 4"))[0] == ("page 4", 4)
+    assert await search(ingestion, "page 4", owner="someone else") == []
+
+
+async def test_repeated_text_is_embedded_once(ingestion: Ingestion, embedder: StubEmbedder) -> None:
+    await process(ingestion, await add_document(ingestion, pages=3, owner="a"))
+    assert sorted(embedder.embedded) == ["page 1", "page 2", "page 3"]
+    embedder.embedded.clear()
+    await process(ingestion, await add_document(ingestion, pages=4, owner="b"))
+    assert embedder.embedded == ["page 4"]
+    assert len(await search(ingestion, "page", owner="b")) == 4
+
+
+async def test_indexing_waits_while_the_embedding_service_is_down(
+    ingestion: Ingestion, embedder: StubEmbedder, broker: RecordingBroker
+) -> None:
+    document_id = await add_document(ingestion, pages=2)
+    embedder.is_down = True
+    with pytest.raises(EmbeddingError):
+        await process(ingestion, document_id)
+    assert (await load(ingestion, document_id))[0].status is DocumentStatus.INDEXING
+
+    embedder.is_down = False
+    await make_stale(ingestion)
+    await ingestion.release_stale_work()
+    broker.jobs.clear()
+    await ingestion.process_document(document_id)
+    assert [job.task_name for job in broker.jobs] == [TaskName.INDEX_DOCUMENT]
+    await ingestion.index_document(document_id)
+    assert (await load(ingestion, document_id))[0].status is DocumentStatus.COMPLETED
+    assert len(await search(ingestion, "page")) == 2
+
+
+async def test_indexing_again_replaces_what_changed(
+    ingestion: Ingestion, embedder: StubEmbedder
+) -> None:
+    document_id = await add_document(ingestion, pages=3)
+    await process(ingestion, document_id)
+    embedder.embedded.clear()
+    async with ingestion.sessions.begin() as session:
+        await session.execute(
+            update(Element)
+            .where(Element.document_id == document_id, Element.page_number == 2)
+            .values(text="corrected")
+        )
+        await session.execute(update(Document).values(status=DocumentStatus.INDEXING))
+    await ingestion.index_document(document_id)
+    assert embedder.embedded == ["corrected"]
+    found = await ingestion.index.search(
+        user_id="owner", query="page", document_ids=None, kinds=None, limit=10
+    )
+    assert len(found) == 3
+    assert sorted(await search(ingestion, "page")) == [
+        ("corrected", 2),
+        ("page 1", 1),
+        ("page 3", 3),
+    ]
+
+
+async def test_deleting_a_document_while_it_is_indexed_leaves_nothing_behind(
+    ingestion: Ingestion, embedder: StubEmbedder, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    document_id = await add_document(ingestion, pages=5)
+    embed = embedder.embed
+
+    async def embed_and_delete(texts: list[str]) -> EmbeddingsResponse:
+        async with ingestion.sessions.begin() as session:
+            await session.execute(delete(Document).where(Document.id == document_id))
+        return await embed(texts)
+
+    monkeypatch.setattr(embedder, "embed", embed_and_delete)
+    await process(ingestion, document_id)
+    assert len(embedder.embedded) == ingestion.settings.index_batch_size
+    monkeypatch.undo()
+    found = await ingestion.index.search(
+        user_id="owner", query="page", document_ids=None, kinds=None, limit=10
+    )
+    assert found == []
+
+
+async def test_a_slower_worker_keeps_what_a_faster_one_finished(
+    ingestion: Ingestion, embedder: StubEmbedder, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    document_id = await add_document(ingestion, pages=5)
+    embed = embedder.embed
+
+    async def embed_after_the_other_worker(texts: list[str]) -> EmbeddingsResponse:
+        monkeypatch.undo()
+        await ingestion.index_document(document_id)
+        return await embed(texts)
+
+    monkeypatch.setattr(embedder, "embed", embed_after_the_other_worker)
+    await process(ingestion, document_id)
+    document, pages = await load(ingestion, document_id)
+    assert document.status is DocumentStatus.COMPLETED
+    assert len(await search(ingestion, "page")) == 5
+    for page in pages:
+        assert b"".join([part async for part in ingestion.storage.stream(page.image_key)])
+
+
+async def test_changing_the_embedding_model_fills_a_new_collection(
+    ingestion: Ingestion, embedder: StubEmbedder
+) -> None:
+    await process(ingestion, await add_document(ingestion, pages=3))
+    old, embedder.model = embedder.model, f"test-{uuid4().hex}"
+    assert await search(ingestion, "page") == []
+    embedder.embedded.clear()
+    for _ in range(2):
+        assert await ingestion.indexer.index_stored_chunks() == 1
+    assert sorted(embedder.embedded) == ["page 1", "page 2", "page 3"]
+    assert len(await search(ingestion, "page")) == 3
+    embedder.model = old
+    assert len(await search(ingestion, "page")) == 3

@@ -18,6 +18,7 @@ from docchat_core.documents import (
     Table,
     document_prefix,
 )
+from docchat_core.index import SearchIndexError
 from docchat_core.queue import enqueue_document
 from docchat_core.storage import StorageError
 from docchat_core.tables import TableValue, read_table
@@ -204,7 +205,8 @@ async def delete_document(resources: Resources, document_id: UUID) -> None:
     async with resources.sessions.begin() as session:
         await session.execute(delete(Document).where(Document.id == document_id))
     try:
+        await resources.index.remove_document(document_id)
+        # The files go last: the worker cleans up after files that belong to no document.
         await resources.storage.delete_folder(document_prefix(document_id))
-    except StorageError:
-        # The worker removes files that no longer belong to a document.
-        logger.exception("Could not delete the files of document %s", document_id)
+    except (SearchIndexError, StorageError):
+        logger.exception("Could not delete all content of document %s", document_id)

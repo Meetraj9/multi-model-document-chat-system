@@ -7,12 +7,15 @@ from typing import Annotated
 from uuid import UUID
 
 from docchat_core.database import create_engine, create_session_factory
+from docchat_core.embedding import EmbeddingClient
 from docchat_core.events import IngestionEvents
+from docchat_core.index import ChunkIndex
 from docchat_core.queue import TaskName, create_broker
 from docchat_core.storage import FileStorage
 from redis.asyncio import Redis
 from taskiq import Context, TaskiqDepends, TaskiqEvents, TaskiqState
 
+from docchat_worker.indexing import DocumentIndexer
 from docchat_worker.ingestion import Ingestion
 from docchat_worker.parsing import PageParser
 from docchat_worker.reuse import PageReuse
@@ -45,6 +48,8 @@ async def startup(state: TaskiqState) -> None:
     state.engine = create_engine(settings.database_url)
     state.redis = Redis.from_url(str(settings.redis_url))
     state.storage = FileStorage(settings.storage_url, settings.storage_timeout_seconds)
+    state.embedder = EmbeddingClient(settings.embedding_url, settings.embedding_timeout_seconds)
+    state.index = ChunkIndex.connect(settings, state.embedder)
     # PDFium is not thread-safe, so all file work runs on a single thread.
     state.executor = ThreadPoolExecutor(max_workers=1)
     sessions = create_session_factory(state.engine)
@@ -57,6 +62,8 @@ async def startup(state: TaskiqState) -> None:
         parser=PageParser(settings),
         executor=state.executor,
         reuse=PageReuse(sessions, state.storage),
+        indexer=DocumentIndexer(settings, sessions, state.storage, state.embedder, state.index),
+        index=state.index,
     )
     await asyncio.get_running_loop().run_in_executor(
         state.executor, state.ingestion.parser.load_models
@@ -71,6 +78,8 @@ async def shutdown(state: TaskiqState) -> None:
         await state.maintenance
     state.executor.shutdown()
     await state.storage.close()
+    await state.index.close()
+    await state.embedder.close()
     await state.redis.aclose()
     await state.engine.dispose()
 
@@ -90,3 +99,8 @@ async def parse_pages(
 @broker.task(task_name=TaskName.BUILD_TABLES)
 async def build_tables(document_id: UUID, context: Annotated[Context, TaskiqDepends()]) -> None:
     await context.state.ingestion.build_tables(document_id)
+
+
+@broker.task(task_name=TaskName.INDEX_DOCUMENT)
+async def index_document(document_id: UUID, context: Annotated[Context, TaskiqDepends()]) -> None:
+    await context.state.ingestion.index_document(document_id)

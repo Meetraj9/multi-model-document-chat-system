@@ -1,16 +1,22 @@
 import asyncio
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
+from typing import cast
 from uuid import uuid4
 
 import pytest
 from alembic import command
 from docchat_core.database import SessionFactory, create_engine, create_session_factory
+from docchat_core.embedding import EmbeddingClient
+from docchat_core.index import ChunkIndex
 from docchat_core.migrate import alembic_config
 from docchat_core.settings import CoreSettings
 from docchat_core.storage import FileStorage
 from pydantic import PostgresDsn
+from qdrant_client import AsyncQdrantClient
 from sqlalchemy import text
+
+from .stubs import StubEmbedder
 
 
 @pytest.fixture(scope="session")
@@ -23,6 +29,23 @@ async def storage(settings: CoreSettings) -> AsyncIterator[FileStorage]:
     storage = FileStorage(settings.storage_url, settings.storage_timeout_seconds)
     yield storage
     await storage.close()
+
+
+@pytest.fixture
+def embedder() -> StubEmbedder:
+    return StubEmbedder()
+
+
+@pytest.fixture
+async def index(settings: CoreSettings, embedder: StubEmbedder) -> AsyncIterator[ChunkIndex]:
+    index = ChunkIndex.connect(settings, cast(EmbeddingClient, embedder))
+    yield index
+    client = AsyncQdrantClient(url=settings.qdrant_url)
+    # Only this test's own collections: other test runs may be using the same server.
+    for name in index._ready:
+        await client.delete_collection(name)
+    await client.close()
+    await index.close()
 
 
 @asynccontextmanager

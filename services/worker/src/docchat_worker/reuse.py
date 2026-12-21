@@ -23,6 +23,14 @@ from docchat_worker.parsing import PagePreview, ParsedPage
 
 logger = logging.getLogger(__name__)
 
+# The stages that start once every page has been handled.
+STATUSES_AFTER_PARSING = (
+    DocumentStatus.BUILDING_TABLES,
+    DocumentStatus.INDEXING,
+    DocumentStatus.COMPLETED,
+    DocumentStatus.COMPLETED_WITH_ISSUES,
+)
+
 
 @dataclass(frozen=True)
 class PageReuse:
@@ -34,7 +42,7 @@ class PageReuse:
     async def find_document_pages(
         self, document: Document, numbers: list[int]
     ) -> dict[int, ParsedPage]:
-        """Pages of an equal file that the same parser version finished."""
+        """Pages of an equal file that the same parser version parsed in full."""
         async with self.sessions() as session:
             source = await session.scalar(
                 select(Document.id)
@@ -42,9 +50,7 @@ class PageReuse:
                     Document.sha256 == document.sha256,
                     Document.id != document.id,
                     Document.parser_version == document.parser_version,
-                    Document.status.in_(
-                        [DocumentStatus.COMPLETED, DocumentStatus.COMPLETED_WITH_ISSUES]
-                    ),
+                    Document.status.in_(STATUSES_AFTER_PARSING),
                     ~select(Page)
                     .where(Page.document_id == Document.id, Page.status != PageStatus.PARSED)
                     .exists(),

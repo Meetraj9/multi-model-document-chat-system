@@ -1,0 +1,20 @@
+[project]
+name = "docchat-embedding"
+version = "0.1.0"
+requires-python = ">=3.13,<3.14"
+dependencies = [
+    "docchat-core",
+    "fastapi>=0.168",
+    "huggingface-hub>=2.8",
+    "numpy>=2.5.5",
+    "onnxruntime>=1.32",
+    "tokenizers>=0.23",
+    "uvicorn>=0.58",
+]
+
+[build-system]
+requires = ["uv_build>=0.7.15,<1"]
+build-backend = "uv_build"
+
+[tool.uv.sources]
+docchat-core = { workspace = true }

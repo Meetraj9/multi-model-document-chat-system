@@ -9,6 +9,7 @@ dependencies = []
 dev = [
     "docchat-api",
     "docchat-core",
+    "docchat-embedding",
     "docchat-worker",
     "mypy",
     "pytest",
@@ -30,6 +31,7 @@ members = ["packages/*", "services/*"]
 [tool.uv.sources]
 docchat-api = { workspace = true }
 docchat-core = { workspace = true }
+docchat-embedding = { workspace = true }
 docchat-worker = { workspace = true }
 
 [tool.ruff]
@@ -44,11 +46,11 @@ select = ["ASYNC", "B", "E", "F", "I", "N", "PTH", "RUF", "S", "SIM", "UP"]
 
 [tool.mypy]
 strict = true
-packages = ["docchat_core", "docchat_api", "docchat_worker"]
+packages = ["docchat_core", "docchat_api", "docchat_embedding", "docchat_worker"]
 plugins = ["pydantic.mypy"]
 
 [[tool.mypy.overrides]]
-module = ["pyarrow.*", "pypdfium2.*"]
+module = ["pyarrow.*", "pypdfium2.*", "onnxruntime.*"]
 ignore_missing_imports = true
 
 [[tool.mypy.overrides]]

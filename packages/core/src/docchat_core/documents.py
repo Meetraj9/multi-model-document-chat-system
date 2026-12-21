@@ -36,6 +36,7 @@ class DocumentStatus(StrEnum):
     INSPECTING = "inspecting"
     PARSING = "parsing"
     BUILDING_TABLES = "building_tables"
+    INDEXING = "indexing"
     COMPLETED = "completed"
     COMPLETED_WITH_ISSUES = "completed_with_issues"
     FAILED = "failed"
@@ -60,7 +61,7 @@ class PageMethod(StrEnum):
     BLANK = "blank"
 
 
-def _string_enum(enum: type[StrEnum]) -> Enum:
+def string_enum(enum: type[StrEnum]) -> Enum:
     return Enum(
         enum,
         native_enum=False,
@@ -81,11 +82,11 @@ class Document(Base):
     id: Mapped[UUID] = mapped_column(primary_key=True, default=uuid4)
     owner_id: Mapped[str] = mapped_column(String(255))
     filename: Mapped[str] = mapped_column(String(255))
-    media_type: Mapped[MediaType] = mapped_column(_string_enum(MediaType))
+    media_type: Mapped[MediaType] = mapped_column(string_enum(MediaType))
     size_bytes: Mapped[int] = mapped_column(BigInteger)
     sha256: Mapped[str] = mapped_column(String(64))
     status: Mapped[DocumentStatus] = mapped_column(
-        _string_enum(DocumentStatus), default=DocumentStatus.UPLOADED
+        string_enum(DocumentStatus), default=DocumentStatus.UPLOADED
     )
     attempts: Mapped[int] = mapped_column(default=0)
     page_count: Mapped[int | None]
@@ -113,9 +114,9 @@ class Page(Base):
         ForeignKey("documents.id", ondelete="CASCADE"), primary_key=True
     )
     number: Mapped[int] = mapped_column(primary_key=True)
-    status: Mapped[PageStatus] = mapped_column(_string_enum(PageStatus), default=PageStatus.PENDING)
+    status: Mapped[PageStatus] = mapped_column(string_enum(PageStatus), default=PageStatus.PENDING)
     attempts: Mapped[int] = mapped_column(default=0)
-    method: Mapped[PageMethod | None] = mapped_column(_string_enum(PageMethod))
+    method: Mapped[PageMethod | None] = mapped_column(string_enum(PageMethod))
     width: Mapped[float | None]
     height: Mapped[float | None]
     # Identifies what the page shows, so that an equal page need not be parsed again.
@@ -152,7 +153,7 @@ class Element(Base):
     document_id: Mapped[UUID] = mapped_column(primary_key=True)
     page_number: Mapped[int] = mapped_column(primary_key=True)
     position: Mapped[int] = mapped_column(primary_key=True)
-    kind: Mapped[ElementKind] = mapped_column(_string_enum(ElementKind))
+    kind: Mapped[ElementKind] = mapped_column(string_enum(ElementKind))
     heading_level: Mapped[int | None]
     text: Mapped[str] = mapped_column(Text)
     # Fractions of the page size, measured from the top-left corner.
@@ -200,8 +201,8 @@ class DocumentIssue(Base):
         ForeignKey("documents.id", ondelete="CASCADE"), primary_key=True
     )
     position: Mapped[int] = mapped_column(primary_key=True)
-    kind: Mapped[IssueKind] = mapped_column(_string_enum(IssueKind))
-    severity: Mapped[Severity] = mapped_column(_string_enum(Severity))
+    kind: Mapped[IssueKind] = mapped_column(string_enum(IssueKind))
+    severity: Mapped[Severity] = mapped_column(string_enum(Severity))
     message: Mapped[str] = mapped_column(Text)
     page: Mapped[int | None]
     region: Mapped[dict[str, Any] | None] = mapped_column(JSONB)

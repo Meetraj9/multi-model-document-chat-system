@@ -11,3 +11,14 @@ class CoreSettings(BaseSettings):
 
     storage_url: str
     storage_timeout_seconds: float = 30
+
+    qdrant_url: str
+    qdrant_timeout_seconds: int = 30
+    # Passages taken from each of the two searches before they are merged.
+    search_candidates: int = 50
+    # Weight of the keyword search against 1 for the search by meaning.
+    search_keyword_weight: float = 0.5
+
+    embedding_url: str
+    # A batch of long passages can take a while on a busy CPU.
+    embedding_timeout_seconds: float = 180

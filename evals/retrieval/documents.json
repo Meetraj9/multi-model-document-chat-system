@@ -1,0 +1,65 @@
+[
+ {
+  "file": "aapl20.pdf",
+  "kind": "company filing",
+  "description": "Annual report of the same technology company, 2020",
+  "url": "https://s2.q4cdn.com/470004039/files/doc_financials/2020/q4/_10-K-2020-(As-Filed).pdf",
+  "sha256": "64e5a0844f9a596b182f74f289698665be924cf27a1e1c661f2e901308051c95"
+ },
+ {
+  "file": "aapl22.pdf",
+  "kind": "company filing",
+  "description": "Annual report of a technology company, 2022",
+  "url": "https://d18rn0p25nwr6d.cloudfront.net/CIK-0000320193/b4266e40-1de6-4a34-9dfb-8632b8bd57e0.pdf",
+  "sha256": "47477f5db988ceb43837158418df0475373bd824e575fa195dbfb68508f7347d"
+ },
+ {
+  "file": "aapl23.pdf",
+  "kind": "company filing",
+  "description": "Annual report of the same technology company, 2023",
+  "url": "https://s2.q4cdn.com/470004039/files/doc_earnings/2023/q4/filing/_10-K-Q4-2023-As-Filed.pdf",
+  "sha256": "e36d41ed3a32874efba3e33dc89ef7e1329e32a26e91b453cb0e9b680288a783"
+ },
+ {
+  "file": "aapl24.pdf",
+  "kind": "company filing",
+  "description": "Annual report of the same technology company, 2024",
+  "url": "https://s2.q4cdn.com/470004039/files/doc_earnings/2024/q4/filing/10-Q4-2024-As-Filed.pdf",
+  "sha256": "319e1217afe72f194575e63350ea6c813eaf5caf0c24e59ce8b221fc1b3ea0d4"
+ },
+ {
+  "file": "filing.html",
+  "kind": "web page",
+  "description": "Annual report of a small company, 2016, as HTML; one record of the TeraflopAI/SEC-EDGAR dataset",
+  "url": null,
+  "sha256": "67481f9b5d39fe0534d82acfc41624160e7b911bdb4a0b8d6765fffea232c8fd"
+ },
+ {
+  "file": "nist.pdf",
+  "kind": "public guidance",
+  "description": "NIST SP 800-207, Zero Trust Architecture",
+  "url": "https://nvlpubs.nist.gov/nistpubs/SpecialPublications/NIST.SP.800-207.pdf",
+  "sha256": "0290d6ece24874287316f4bf430fef770aa4ec08a2227c8f2c1e5b2ff975e03d"
+ },
+ {
+  "file": "manual.pdf",
+  "kind": "technical handbook",
+  "description": "NASA Systems Engineering Handbook",
+  "url": "https://www.nasa.gov/wp-content/uploads/2018/09/nasa_systems_engineering_handbook_0.pdf",
+  "sha256": "8eeb4887a4dc57a23049da7dd2ed556833cf98e214b240468d987873164ff688"
+ },
+ {
+  "file": "paper.pdf",
+  "kind": "research paper",
+  "description": "Docling Technical Report",
+  "url": "https://arxiv.org/pdf/2408.09869v5",
+  "sha256": "82dd470712ce8389f19f20eb9330475e2166a281f8c7990a9f1d0763d73b4d22"
+ },
+ {
+  "file": "scans.pdf",
+  "kind": "scanned forms",
+  "description": "30 scanned pages from the validation split of lmms-lab-encoder/DocVQA",
+  "url": null,
+  "sha256": "62777db490d88bd9f9f9687c3a63bf578bbaf6aeedeaadb3cd9d90af3db7bcaf"
+ }
+]

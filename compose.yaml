@@ -4,6 +4,8 @@ x-app-environment: &app-environment
   DATABASE_URL: postgresql+psycopg://docchat:${POSTGRES_PASSWORD:?}@postgres:5432/docchat
   REDIS_URL: redis://redis:6379/0
   STORAGE_URL: http://storage:8888
+  QDRANT_URL: http://qdrant:6333
+  EMBEDDING_URL: http://embedding:8000
 
 x-app-dependencies: &app-dependencies
   migrate:
@@ -11,6 +13,8 @@ x-app-dependencies: &app-dependencies
   redis:
     condition: service_healthy
   storage:
+    condition: service_healthy
+  qdrant:
     condition: service_healthy
 
 services:
@@ -49,6 +53,38 @@ services:
       interval: 3s
       retries: 30
     mem_limit: 512m
+
+  qdrant:
+    image: qdrant/qdrant:v1.20.4
+    environment:
+      QDRANT__TELEMETRY_DISABLED: "true"
+    ports: ["127.0.0.1:${QDRANT_PORT:-56333}:6333"]
+    volumes: ["qdrant:/qdrant/storage"]
+    healthcheck:
+      # The image has no HTTP client, only bash.
+      test: ["CMD", "bash", "-c", "exec 3<>/dev/tcp/127.0.0.1/6333 && printf 'GET /readyz HTTP/1.0\\r\\n\\r\\n' >&3 && grep -q ' 200 ' <&3"]
+      interval: 3s
+      retries: 20
+    mem_limit: 512m
+
+  embedding:
+    build:
+      context: .
+      target: embedding
+      args:
+        PACKAGE: docchat-embedding
+    image: docchat-embedding
+    command: ["uvicorn", "--factory", "docchat_embedding.main:create_app", "--host", "0.0.0.0"]
+    ports: ["127.0.0.1:${EMBEDDING_PORT:-58001}:8000"]
+    volumes: ["embedding:/opt/models"]
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/model')"]
+      interval: 10s
+      # The first start downloads the model.
+      start_period: 10m
+      start_interval: 2s
+    restart: unless-stopped
+    mem_limit: 1536m
 
   migrate:
     build: &api-build
@@ -99,6 +135,8 @@ services:
     volumes: ["models:/opt/models:ro"]
     depends_on:
       <<: *app-dependencies
+      embedding:
+        condition: service_healthy
       models:
         condition: service_completed_successfully
     restart: unless-stopped
@@ -109,4 +147,6 @@ volumes:
   postgres:
   redis:
   storage:
+  qdrant:
+  embedding:
   models:
