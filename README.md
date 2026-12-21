@@ -4,6 +4,7 @@ Upload complex documents (prose, tables, charts, scans) and ask questions about 
 
 - [Original requirements](docs/requirements.md)
 - [Product and engineering spec](docs/SPEC.md)
+- [Build plan](docs/PLAN.md)
 - [Architecture and trade-offs](ARCHITECTURE.md)
 
 Status: design. No application code yet.

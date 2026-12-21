@@ -133,8 +133,8 @@ Latency rises once queries outnumber CPU cores, so each replica runs at most 8 a
 
 - One collection for all users. `user_id` is a keyword index with `is_tenant: true`, which stores each user's points together. Qdrant advises against one collection per tenant.
 - `m: 0` and `payload_m: 16` build search graphs per user instead of one global graph, so search cost follows a user's own data more than total size.
-- Dense search first. Sparse vectors are kept as an option for exact terms such as "ASC 842", with term statistics limited to the user's data through Qdrant's `idf` filter. They are **not** merged with equal weight by default, because that made results worse in our test (section 10). A reranker or lower sparse weight must beat dense-only search on the eval set first.
-- Payload indexes on `document_id`, element type, and extracted metadata such as company and fiscal year.
+- Dense search first. Sparse vectors are kept as an option for exact terms such as part numbers or clause references, with term statistics limited to the user's data through Qdrant's `idf` filter. They are **not** merged with equal weight by default, because that made results worse in our test (section 10). A reranker or lower sparse weight must beat dense-only search on the eval set first.
+- Payload indexes on `document_id`, element type, and extracted metadata, stored as open name and value pairs rather than fields for one kind of document.
 - `qdrant-client` directly instead of `langchain-qdrant`, because we need control of tenant indexes, term statistics and shard keys.
 
 **Growth path:** one node, then more shards and replicas, then tiered multitenancy (Qdrant 1.16+), where a large user moves to a dedicated shard and small users share one.
@@ -170,10 +170,11 @@ These checks prove that a source exists and its values match, not that prose was
 
 ## 9. MCP and authorization
 
-Official `mcp` SDK 2.4 over Streamable HTTP, protocol version 2026-07-28.
+Added in phase 8 of `docs/PLAN.md`; until then the agent calls the same tools as plain functions. Official `mcp` SDK 2.4 over Streamable HTTP, protocol version 2026-07-28.
 
 - The MCP server only verifies tokens. A separate identity provider signs users in and issues them, as the specification and SDK expect.
 - Tokens must be issued for this server (audience check). The user's API token is not passed through; `ai` obtains a separate one for the MCP server.
+- The agent connects through LangChain's own MCP support. `langchain-mcp-adapters` still requires MCP SDK 1.x and would force a downgrade.
 - Our own client is pre-registered. Client ID Metadata Documents are preferred for unknown clients; Dynamic Client Registration is deprecated.
 - Roles: `user` can search and analyse their own documents, `admin` can also see operational data. Scopes are enforced per tool.
 - **Keycloak** handles sign-in, roles and tokens. Its own MCP guide still marks resource indicators (RFC 8707) and Client ID Metadata Documents as experimental. We do not depend on either: our client is pre-registered, and a client scope with an audience mapper ties tokens to the MCP server. Third-party MCP clients would need those features enabled.
@@ -235,7 +236,7 @@ Cells are read from the HTML itself, so there is no OCR or table-detection error
 - The viewer shows page images for HTML and the original file for PDF.
 - Docling runs this browser offline with JavaScript disabled. Remote images stay off. Workers need Chromium installed.
 
-Plan: use 10-K filings for three companies across fiscal years 2021 and 2022. Take most as PDFs published by the companies, since PDF is the main requirement, and some as SEC HTML. Rasterise some PDF pages to act as scans. Add samples from DocVQA and PubTabNet.
+**Test corpus.** 10 to 15 documents of at least five kinds: SEC filings, technical manuals, public-sector or compliance reports, research papers, scanned forms from DocVQA, and HTML pages. No kind exceeds 40%, and one kind is held out from tuning. PubTabNet samples test table extraction. This keeps the system from being shaped around filings.
 
 ## 13. Limits
 

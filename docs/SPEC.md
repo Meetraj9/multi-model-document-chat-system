@@ -58,15 +58,9 @@ A user uploads complex documents, watches them being processed, then asks questi
 
 ## 7. Data
 
-- SEC 10-K filings as the main corpus, plus scanned pages and complex table images. **[brief]**
+- SEC filings, scanned pages and complex table images. **[brief]**
+- Other kinds of document as well. Nothing in the system may depend on one domain.
 
 ## Delivery order
 
-1. **Foundation:** uv workspace, Compose, settings, database schema, sign-in.
-2. **Ingestion:** validation, page checkpoints, parsing, table stitching, flags, deduplication, SSE progress.
-3. **Retrieval:** chunking, embeddings, Qdrant hybrid search, table catalog, latency benchmark.
-4. **Answering:** MCP tools, agent, citation verification, refusal, guardrail, charts, SSE.
-5. **Evaluation:** datasets, deterministic checks, judges, MLflow reports.
-6. **Frontend**, then **hosting**.
-
-A stage is finished when its behaviour has been run end to end, including its failure cases.
+See [PLAN.md](PLAN.md). The baseline comes first; sign-in, MCP, charts and the frontend follow.
