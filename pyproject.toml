@@ -19,6 +19,11 @@ dev = [
 [tool.uv]
 package = false
 
+[[tool.uv.index]]
+name = "pytorch-cpu"
+url = "https://download.pytorch.org/whl/cpu"
+explicit = true
+
 [tool.uv.workspace]
 members = ["packages/*", "services/*"]
 
@@ -45,6 +50,10 @@ plugins = ["pydantic.mypy"]
 [[tool.mypy.overrides]]
 module = ["pypdfium2.*"]
 ignore_missing_imports = true
+
+[[tool.mypy.overrides]]
+module = ["docling_core.*"]
+implicit_reexport = true
 
 [tool.pytest.ini_options]
 asyncio_mode = "auto"

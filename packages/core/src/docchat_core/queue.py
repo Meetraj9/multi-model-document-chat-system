@@ -9,7 +9,8 @@ from docchat_core.settings import CoreSettings
 
 
 class TaskName(StrEnum):
-    INSPECT_DOCUMENT = "documents.inspect"
+    PROCESS_DOCUMENT = "documents.process"
+    PARSE_PAGES = "documents.parse_pages"
 
 
 def create_broker(settings: CoreSettings) -> RedisStreamBroker:
@@ -23,6 +24,14 @@ def create_broker(settings: CoreSettings) -> RedisStreamBroker:
     )
 
 
-async def enqueue_document_task(broker: AsyncBroker, task: TaskName, document_id: UUID) -> None:
+async def _enqueue(broker: AsyncBroker, task: TaskName, **arguments: object) -> None:
     kicker: AsyncKicker[..., None] = AsyncKicker(task_name=task, broker=broker, labels={})
-    await kicker.kiq(document_id=str(document_id))
+    await kicker.kiq(**arguments)
+
+
+async def enqueue_document(broker: AsyncBroker, document_id: UUID) -> None:
+    await _enqueue(broker, TaskName.PROCESS_DOCUMENT, document_id=str(document_id))
+
+
+async def enqueue_pages(broker: AsyncBroker, document_id: UUID, numbers: list[int]) -> None:
+    await _enqueue(broker, TaskName.PARSE_PAGES, document_id=str(document_id), numbers=numbers)

@@ -14,9 +14,20 @@ COPY packages packages
 COPY services services
 RUN uv sync --locked --no-dev --no-editable --package ${PACKAGE}
 
-FROM python:3.13-slim-trixie
+FROM python:3.13-slim-trixie AS service
 RUN useradd --create-home --uid 1000 app
 COPY --from=build /app/.venv /app/.venv
 ENV PATH=/app/.venv/bin:$PATH PYTHONUNBUFFERED=1
 WORKDIR /home/app
+USER app
+
+FROM service AS worker
+USER root
+ENV PLAYWRIGHT_BROWSERS_PATH=/opt/browsers MODEL_DIR=/opt/models HF_HUB_DISABLE_TELEMETRY=1
+# The browser lays out HTML documents. Its installer needs libatomic1.
+RUN apt-get update \
+    && apt-get install --yes --no-install-recommends libatomic1 \
+    && playwright install --with-deps --only-shell chromium \
+    && rm -rf /var/lib/apt/lists/* \
+    && install --directory --owner app /opt/models
 USER app

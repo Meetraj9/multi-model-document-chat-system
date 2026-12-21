@@ -37,7 +37,7 @@ MLflow receives traces from the workers, ai and mcp.
 | PaddleOCR-VL | Apache-2.0 | Strong published scores. Best suited to GPU serving. |
 | Unstructured 0.27 | Apache-2.0 | Broad file support. Not benchmarked here. |
 
-**Async.** Docling's converter is a blocking, CPU-heavy call, so workers run it in separate processes. The API stays responsive because it only queues the work. `docling-serve` does offer async jobs with a Redis queue, but tracks jobs per conversion request. We need checkpoints per page, so we call the library directly with `page_range`.
+**Async.** Docling's converter is a blocking, CPU-heavy call, so each worker process parses one batch at a time on its own thread. The API stays responsive because it only queues the work. `docling-serve` does offer async jobs with a Redis queue, but tracks jobs per conversion request. We need checkpoints per page, so we call the library directly with `page_range`.
 
 **OCR.** Docling with RapidOCR on pages that lack usable text. Regions with low OCR confidence go to a vision model, keeping Docling's coordinates. If scanned volume grows, PaddleOCR-VL on a GPU worker is the next step.
 
@@ -51,20 +51,36 @@ MLflow receives traces from the workers, ai and mcp.
 
 - One worker needs roughly 4 to 5 minutes for a digital 80-page filing. Pages are independent, so more workers shorten this, as long as each has its own CPU cores.
 - A worker used up to 1.9 GB of memory and took 7 to 27 s to load its models, so workers stay running and get about 2.5 GB each.
+- The worker container peaked at 2.1 GB while parsing scans, HTML and digital pages, so it is limited to 3 GB. Its image is 3.7 GB.
+- On an Apple laptop the Linux container is about three times slower than running the worker directly (88 s against 29 s for 16 digital pages) and uses about five times the CPU time. The likely cause is that Linux containers cannot use Apple's accelerated maths library.
+- Two workers on an 8 GB laptop were no faster than one, because the machine ran out of memory. Scaling is measured in phase 10 on suitable hardware.
 - Apple's GPU was no faster than the CPU in this test.
 - Docling publishes 3.1 to 7.9 pages per second for digital PDFs on NVIDIA GPUs. GPU workers are the step after adding CPU workers.
 - Pages are sent in small batches but saved individually, which keeps page-level recovery.
 
-**Accuracy so far.** On the income statement page, all printed figures checked were correct, both digital and scanned, though the three date headers each repeated "Years ended". That is one table. Before committing, test a sample of PubTabNet tables, 10-K pages and poor-quality scans, and compare MinerU if accuracy is weak.
+**Accuracy.** Checked on 38 random pages from OmniDocBench (seven document types) and PubTabNet, with 31 labelled tables. "Content" compares cell text, "structure" compares rows and columns; 1.0 is perfect.
+
+| Input | Tables found | Content | Structure |
+|---|---|---|---|
+| Page images | 30 of 31 | 0.89 | 0.81 |
+| The same kind of tables as digital PDF | 26 of 28 | 0.91 | 0.90 |
+| Clean 200 dpi scan of that PDF | 27 of 28 | 0.93 | 0.90 |
+| Small, low-resolution crops (about 500 px wide) | included above | 0.68 | 0.58 |
+
+- 25 of the 28 full pages kept at least 95% of the labelled words.
+- Docling's second table model (TableFormer V2) was worse on the digital set (0.77 and 0.71), so the default is kept.
+- **Known weak spots:** very low-resolution images, where rows merge, and tables printed sideways on an upright page, where rows and columns are mixed up. Landscape pages stored with a rotation read correctly. Both weak spots need to be flagged, not trusted.
 
 ## 2. Checkpoints, retries and lost data
 
 Stages: `validate -> parse -> stitch tables -> chunk -> embed -> index`. Parsing is tracked per page, embedding per batch.
 
 - Each unit has a Postgres row with status, attempts, error, duration and tokens. Output is saved before the row is marked done.
-- Units are idempotent through content-derived ids, so running one twice is safe.
+- A worker claims a page by changing its status in one statement, so a job delivered twice does the work once. Saving a page replaces its content in one transaction.
 - Rate limits and timeouts retry with backoff and respect `Retry-After`. Permanent errors fail that unit only, and the document becomes `completed_with_issues`.
-- A periodic sweep requeues units whose worker died.
+- A periodic sweep requeues units whose worker died, 15 minutes after their last update. Pages that were running are retried one at a time, in case one of them caused the crash, and are given up after three attempts.
+- The last page to finish completes the document. The check holds a lock on the document row, so it happens once.
+- Deleting a document removes its rows first and its files second. The sweep removes files left behind if the second step fails.
 - A shared Redis limiter enforces each provider's request and token limits across all workers.
 
 **Split tables.** After parsing, a table at the foot of one page is compared with one at the top of the next, using columns, headers and position. A confident match is joined and keeps both page regions. An uncertain match stays separate and is flagged.
@@ -214,7 +230,7 @@ The linked datasets need some adaptation:
 - **TeraflopAI/SEC-EDGAR** holds raw filings and extracted text, about 590 GB. **sp500-edgar-10k** holds plain text by section. Neither provides PDFs, so neither has page numbers to cite.
 - **nielsr/docvqa** is not publicly accessible. `lmms-lab-encoder/DocVQA` is.
 
-**Accepted uploads:** PDF, images and HTML. An image is wrapped in a one-page PDF, so it uses the same viewer as PDFs.
+**Accepted uploads:** PDF, images and HTML. Every page of every type is stored as an image, and positions are fractions of that image, so one viewer serves all three.
 
 **HTML is parsed directly.** Docling's default HTML reader is fast but returns no page numbers or positions, so citations could not point anywhere. With `render_page=True` it lays the page out in headless Chromium and returns both. Measured on a real 10-K from TeraflopAI/SEC-EDGAR:
 
@@ -231,7 +247,6 @@ Cells are read from the HTML itself, so there is no OCR or table-detection error
 - A slice can cut a table: 8 of 100 in this filing. The table data stays whole. Cells have their own positions, so its highlight is split across slices.
 - Filings use empty spacer columns and separate `$` columns, which are cleaned up before a table is stored.
 - An HTML file is one checkpoint unit rather than one per page, because it renders in seconds.
-- The viewer shows page images for HTML and the original file for PDF.
 - Docling runs this browser offline with JavaScript disabled. Remote images stay off. Workers need Chromium installed.
 
 **Test corpus.** 10 to 15 documents of at least five kinds: SEC filings, technical manuals, public-sector or compliance reports, research papers, scanned forms from DocVQA, and HTML pages. No kind exceeds 40%, and one kind is held out from tuning. PubTabNet samples test table extraction. This keeps the system from being shaped around filings.

@@ -53,6 +53,7 @@ services:
   migrate:
     build: &api-build
       context: .
+      target: service
       args:
         PACKAGE: docchat-api
     image: docchat-api
@@ -78,19 +79,34 @@ services:
     restart: unless-stopped
     mem_limit: 256m
 
-  worker:
-    build:
+  models:
+    build: &worker-build
       context: .
+      target: worker
       args:
         PACKAGE: docchat-worker
     image: docchat-worker
-    command: ["taskiq", "worker", "docchat_worker.main:broker", "--workers", "1", "--max-async-tasks", "4"]
-    environment: *app-environment
-    depends_on: *app-dependencies
+    command: ["docling-tools", "models", "download", "--output-dir", "/opt/models", "layout", "tableformer", "rapidocr"]
+    volumes: ["models:/opt/models"]
+
+  worker:
+    build: *worker-build
+    image: docchat-worker
+    command: ["taskiq", "worker", "docchat_worker.main:broker", "--workers", "1", "--max-async-tasks", "1"]
+    environment:
+      <<: *app-environment
+      HF_HUB_OFFLINE: "1"
+    volumes: ["models:/opt/models:ro"]
+    depends_on:
+      <<: *app-dependencies
+      models:
+        condition: service_completed_successfully
     restart: unless-stopped
-    mem_limit: 512m
+    stop_grace_period: 1m
+    mem_limit: 3g
 
 volumes:
   postgres:
   redis:
   storage:
+  models:

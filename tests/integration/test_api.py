@@ -1,7 +1,9 @@
 import asyncio
+import json
 import os
 from collections.abc import AsyncIterator
 from io import BytesIO
+from itertools import pairwise
 from typing import Any
 from uuid import uuid4
 
@@ -11,7 +13,7 @@ from httpx import AsyncClient
 from PIL import Image
 
 API_URL = os.environ.get("API_URL", "http://127.0.0.1:8000")
-TERMINAL_STATUSES = {"inspected", "failed"}
+TERMINAL_STATUSES = {"completed", "completed_with_issues", "failed"}
 
 
 @pytest.fixture
@@ -41,7 +43,7 @@ async def upload_and_wait(client: AsyncClient, content: bytes, filename: str) ->
     response = await client.post("/documents", files={"file": (filename, content)})
     assert response.status_code == 202, response.text
     document: dict[str, Any] = response.json()
-    async with asyncio.timeout(20):
+    async with asyncio.timeout(60):
         while document["status"] not in TERMINAL_STATUSES:
             await asyncio.sleep(0.1)
             document = (await client.get(f"/documents/{document['id']}")).json()
@@ -53,15 +55,15 @@ async def upload_and_wait(client: AsyncClient, content: bytes, filename: str) ->
     [
         (pdf_bytes(3), "three pages.pdf", "application/pdf", 3),
         (png_bytes(), "picture.png", "image/png", 1),
-        (b"<!doctype html><html><p>Hello</p></html>", "page.html", "text/html", None),
+        (b"<!doctype html><html><p>Hello</p></html>", "page.html", "text/html", 1),
         (pdf_bytes(1), "misleading.png", "application/pdf", 1),
     ],
 )
-async def test_supported_files_are_inspected(
-    client: AsyncClient, content: bytes, filename: str, media_type: str, page_count: int | None
+async def test_supported_files_are_processed(
+    client: AsyncClient, content: bytes, filename: str, media_type: str, page_count: int
 ) -> None:
     document = await upload_and_wait(client, content, filename)
-    assert document["status"] == "inspected"
+    assert document["status"] == "completed"
     assert document["media_type"] == media_type
     assert document["page_count"] == page_count
     assert document["filename"] == filename
@@ -115,3 +117,83 @@ async def test_all_dependencies_are_ready(client: AsyncClient) -> None:
         "ready": True,
         "checks": {"database": True, "queue": True, "storage": True},
     }
+
+
+async def read_events(
+    client: AsyncClient, document_id: str, last_event_id: str | None = None
+) -> list[tuple[str, str, dict[str, Any]]]:
+    headers = {"Last-Event-ID": last_event_id} if last_event_id else {}
+    events = []
+    async with (
+        asyncio.timeout(60),
+        client.stream("GET", f"/documents/{document_id}/events", headers=headers) as response,
+    ):
+        assert response.status_code == 200
+        event: dict[str, str] = {}
+        async for line in response.aiter_lines():
+            name, _, value = line.partition(": ")
+            if name in ("id", "event", "data"):
+                event[name] = value
+            elif not line and "data" in event:
+                events.append((event["id"], event["event"], json.loads(event["data"])))
+                event = {}
+    return events
+
+
+async def test_page_content_and_image_can_be_read(client: AsyncClient) -> None:
+    html = b"<!doctype html><h1>Plan</h1><table><tr><th>Item</th></tr><tr><td><b>Pump</b></td></tr>"
+    url = f"/documents/{(await upload_and_wait(client, html, 'plan.html'))['id']}/pages"
+    (summary,) = (await client.get(url)).json()
+    assert (summary["status"], summary["method"]) == ("parsed", "html")
+
+    elements = (await client.get(f"{url}/1")).json()["elements"]
+    assert [element["kind"] for element in elements] == ["heading", "table"]
+    assert [cell["text"] for cell in elements[1]["table"]["cells"]] == ["Item", "Pump"]
+    for element in elements:
+        region = element["region"]
+        assert 0 <= region["left"] < region["right"] <= 1
+        assert 0 <= region["top"] < region["bottom"] <= 1
+
+    image = await client.get(f"{url}/1/image")
+    assert image.headers["content-type"] == "image/webp"
+    assert Image.open(BytesIO(image.content)).width > 0
+    assert (await client.get(f"{url}/2")).status_code == 404
+
+
+async def test_progress_can_be_followed_and_resumed(client: AsyncClient) -> None:
+    body = {"file": ("a.html", b"<!doctype html><p>Hello</p>")}
+    document_id = (await client.post("/documents", files=body)).json()["id"]
+    events = await read_events(client, document_id)
+    assert events[-1][1] == "document"
+    assert events[-1][2]["status"] == "completed"
+
+    replayed = await read_events(client, document_id, "0-1")
+    ids = [tuple(map(int, event_id.split("-"))) for event_id, _, _ in replayed]
+    assert all(earlier < later for earlier, later in pairwise(ids))
+    middle = len(replayed) // 2
+    resumed = await read_events(client, document_id, replayed[middle][0])
+    assert resumed == replayed[middle + 1 :]
+    assert (await read_events(client, document_id))[-1][2]["status"] == "completed"
+
+
+async def test_a_finished_document_has_nothing_to_retry(client: AsyncClient) -> None:
+    document = await upload_and_wait(client, pdf_bytes(1), "blank.pdf")
+    response = await client.post(f"/documents/{document['id']}/retry")
+    assert response.status_code == 409
+
+
+async def test_a_deleted_document_is_gone(client: AsyncClient) -> None:
+    url = f"/documents/{(await upload_and_wait(client, pdf_bytes(1), 'a.pdf'))['id']}"
+    assert (await client.delete(url)).status_code == 204
+    for path in ("", "/pages", "/pages/1", "/pages/1/image", "/events"):
+        assert (await client.get(url + path)).status_code == 404
+
+
+async def test_other_users_cannot_reach_any_document_route(client: AsyncClient) -> None:
+    url = f"/documents/{(await upload_and_wait(client, pdf_bytes(1), 'a.pdf'))['id']}"
+    other = {"X-User-Id": f"user-{uuid4()}"}
+    for path in ("", "/pages", "/pages/1", "/pages/1/image", "/events"):
+        assert (await client.get(url + path, headers=other)).status_code == 404
+    assert (await client.post(f"{url}/retry", headers=other)).status_code == 404
+    assert (await client.delete(url, headers=other)).status_code == 404
+    assert (await client.get(url)).status_code == 200

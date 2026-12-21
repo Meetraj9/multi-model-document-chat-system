@@ -1,5 +1,6 @@
 import asyncio
 from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
 from uuid import uuid4
 
 import pytest
@@ -24,8 +25,8 @@ async def storage(settings: CoreSettings) -> AsyncIterator[FileStorage]:
     await storage.close()
 
 
-@pytest.fixture(scope="session")
-async def database_url(settings: CoreSettings) -> AsyncIterator[PostgresDsn]:
+@asynccontextmanager
+async def temporary_database(settings: CoreSettings) -> AsyncIterator[PostgresDsn]:
     # A separate database, so the running worker's sweep cannot touch test rows.
     name = f"test_{uuid4().hex}"
     admin = create_engine(settings.database_url).execution_options(isolation_level="AUTOCOMMIT")
@@ -38,11 +39,18 @@ async def database_url(settings: CoreSettings) -> AsyncIterator[PostgresDsn]:
 
 
 @pytest.fixture(scope="session")
-async def sessions(database_url: PostgresDsn) -> AsyncIterator[SessionFactory]:
-    with pytest.MonkeyPatch.context() as patch:
-        patch.setenv("DATABASE_URL", str(database_url))
-        await asyncio.to_thread(command.upgrade, alembic_config(), "head")
-        await asyncio.to_thread(command.check, alembic_config())
-    engine = create_engine(database_url)
-    yield create_session_factory(engine)
-    await engine.dispose()
+async def sessions(settings: CoreSettings) -> AsyncIterator[SessionFactory]:
+    async with temporary_database(settings) as database_url:
+        with pytest.MonkeyPatch.context() as patch:
+            patch.setenv("DATABASE_URL", str(database_url))
+            await asyncio.to_thread(command.upgrade, alembic_config(), "head")
+            await asyncio.to_thread(command.check, alembic_config())
+        engine = create_engine(database_url)
+        yield create_session_factory(engine)
+        await engine.dispose()
+
+
+@pytest.fixture
+async def empty_database(settings: CoreSettings) -> AsyncIterator[PostgresDsn]:
+    async with temporary_database(settings) as database_url:
+        yield database_url

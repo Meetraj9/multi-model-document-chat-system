@@ -7,7 +7,7 @@ Phases 1 to 6 form the **baseline**: upload a document, ask a question, get a ve
 | # | Phase | Result | Status |
 |---|---|---|---|
 | 1 | Foundation | A file can be uploaded, queued and inspected by a worker | Done |
-| 2 | Parsing | Every page is parsed, tracked and retried on its own | |
+| 2 | Parsing | Every page is parsed, tracked and retried on its own | Done |
 | 3 | Tables and quality | Tables are queryable, problems are flagged, repeat work is skipped | |
 | 4 | Retrieval | A question finds the right passages and tables | |
 | 5 | Cited answers | Streaming, verified answers across documents, or a refusal | |
@@ -106,14 +106,14 @@ compose.yaml
 **Build**
 
 1. Tables:
-   - `pages`: document, number, status, attempts, method (`digital`, `ocr`, `html`, `blank`), content key, error, duration
-   - `elements`: page, order, kind (heading, text, list, table, figure, caption), text, position, heading path
+   - `pages`: document, number, status, attempts, method (`digital`, `ocr`, `html`, `blank`), size, OCR confidence, error, duration
+   - `elements`: page, order, kind (heading, text, list, table, figure, caption and others), heading level, text, table cells, position. The heading path is built in phase 4, because it depends on earlier pages and pages are parsed independently.
 2. Page triage before heavy work: blank, has usable text, or needs OCR.
 3. A `Parser` that takes a file and page range and returns our own Pydantic page model. Docling types stay inside this module.
 4. Docling for PDFs and images, with RapidOCR where needed; Docling's HTML reader with `render_page` for HTML.
 5. Pages queued in small batches, saved individually. When the last page finishes, the document moves on. That check is made under a row lock so it happens once.
-6. Retry policy: temporary errors back off and retry up to a limit; permanent errors fail that page only. If a batch fails, its pages are retried one at a time to isolate the bad one.
-7. The phase 1 sweep extended to pages.
+6. Retry policy: work interrupted by a crash or an outage is retried by the sweep up to a limit; a page the parser cannot read fails on its own. If a batch fails, its pages are retried one at a time to isolate the bad one.
+7. The phase 1 sweep extended to pages, and to files whose document no longer exists.
 8. Progress events in Redis Streams, and `GET /documents/{id}/events` over SSE, with `Last-Event-ID` replay.
 9. `POST /documents/{id}/retry` for failed pages only, and `DELETE /documents/{id}`.
 10. Page images, for the viewer and for HTML pages.
@@ -148,7 +148,7 @@ compose.yaml
 2. Column types are inferred from content. A column that does not parse cleanly stays text and is flagged.
 3. Tables continuing across pages are joined when columns, headers and position agree. Uncertain matches stay separate and are flagged.
 4. Storage: one Parquet file per table, and a `tables` catalog (title, columns, units, pages, regions, row count, flags).
-5. `issues`: document, page, region, kind, severity, message. Kinds include low OCR confidence, failed page, uncertain table join, unparsed numbers and empty region.
+5. `issues`: document, page, region, kind, severity, message. Kinds include low OCR confidence, low image resolution, a table printed sideways, failed page, uncertain table join, unparsed numbers and empty region.
 6. Reuse at file and page level, keyed as described in `ARCHITECTURE.md` section 3, including the parser version. A new parser version processes pages again.
 7. `GET /documents/{id}/tables`, `/tables/{id}` and `/documents/{id}/issues`.
 

@@ -1,7 +1,8 @@
 from datetime import datetime
 from uuid import UUID
 
-from docchat_core.documents import DocumentStatus, MediaType
+from docchat_core.content import ElementContent
+from docchat_core.documents import DocumentStatus, MediaType, PageMethod, PageStatus
 from pydantic import BaseModel, ConfigDict
 
 
@@ -28,6 +29,25 @@ class DocumentResponse(BaseModel):
 class DocumentPage(BaseModel):
     items: list[DocumentResponse]
     total: int
+
+
+class PageResponse(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
+    number: int
+    status: PageStatus
+    method: PageMethod | None
+    width: float | None
+    height: float | None
+    ocr_confidence: float | None
+    duration_ms: int | None
+    error_code: str | None
+    error_message: str | None
+
+
+class PageContentResponse(BaseModel):
+    page: PageResponse
+    elements: list[ElementContent]
 
 
 class ErrorResponse(BaseModel):
