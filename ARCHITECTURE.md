@@ -1,6 +1,6 @@
 # Architecture and trade-offs
 
-Status: **proposed, 21 December 2026**. Nothing here is implemented or benchmarked yet. Decisions marked OPEN need the owner's answer. Versions and limits were checked on that date.
+Status: **agreed design, 21 December 2026**. Not implemented yet. Measurements marked "measured" were taken that day on an 8 GB Apple M1 that was already short of memory, so treat them as a slow-side baseline, not server figures.
 
 ## Shape
 
@@ -21,8 +21,9 @@ MLflow receives traces from the workers, ai and mcp.
 | `ai` | agent loop, guardrail, citation verification | concurrent runs (I/O bound) |
 | `worker` | parsing, OCR, chunking, embedding | queue depth (CPU and memory bound) |
 | `mcp` | retrieval and table tools | tool calls |
+| `embedding` | the shared embedding model | texts to embed |
 
-**Why split it this way.** Parsing is heavy on CPU and memory, while chat mostly waits on the network. In one process a large upload would slow every conversation. Splitting further, for example a service each for chunking and embedding, adds network calls without a scaling benefit. All four live in one uv workspace and share a small package of Pydantic models.
+**Why split it this way.** Parsing is heavy on CPU and memory, while chat mostly waits on the network. In one process a large upload would slow every conversation. Splitting further, for example a service each for chunking and embedding, adds network calls without a scaling benefit. Our own services live in one uv workspace and share a small package of Pydantic models.
 
 **Scaling workers.** The API only enqueues work; it does not process it. More worker replicas take more jobs from the same queue, scaled on queue depth. Postgres holds the job state, so losing a worker or the queue loses no completed pages.
 
@@ -38,11 +39,25 @@ MLflow receives traces from the workers, ai and mcp.
 
 MinIO is object storage, not a parser; see section 7.
 
-**Async.** Docling's converter is a blocking, CPU-heavy call, so workers run it in separate processes. `docling-serve` does offer async jobs with a Redis queue, but tracks jobs per conversion request. We need checkpoints per page, so we call the library directly with `page_range`.
+**Async.** Docling's converter is a blocking, CPU-heavy call, so workers run it in separate processes. The API stays responsive because it only queues the work. `docling-serve` does offer async jobs with a Redis queue, but tracks jobs per conversion request. We need checkpoints per page, so we call the library directly with `page_range`.
 
 **OCR.** Docling with RapidOCR on pages that lack usable text. Regions with low OCR confidence go to a vision model, keeping Docling's coordinates. If scanned volume grows, PaddleOCR-VL on a GPU worker is the next step.
 
-**Check before committing.** Run Docling on a sample of PubTabNet tables, 10-K pages and scans. If table accuracy is poor, compare MinerU on the same sample.
+**Speed and load.** Measured on Apple's 80-page 2022 10-K:
+
+| Pages | Time per page |
+|---|---|
+| Digital, 8 pages in one call, CPU | 3.1 s |
+| Digital, one page per call, CPU | 1 to 17 s, highest on dense tables |
+| Scanned, with RapidOCR | 10 to 25 s |
+
+- One worker needs roughly 4 to 5 minutes for a digital 80-page filing. Pages are independent, so more workers shorten this, as long as each has its own CPU cores.
+- A worker used up to 1.9 GB of memory and took 7 to 27 s to load its models, so workers stay running and get about 2.5 GB each.
+- Apple's GPU was no faster than the CPU in this test.
+- Docling publishes 3.1 to 7.9 pages per second for digital PDFs on NVIDIA GPUs. GPU workers are the step after adding CPU workers.
+- Pages are sent in small batches but saved individually, which keeps page-level recovery.
+
+**Accuracy so far.** On the income statement page, all printed figures checked were correct, both digital and scanned, though the three date headers each repeated "Years ended". That is one table. Before committing, test a sample of PubTabNet tables, 10-K pages and poor-quality scans, and compare MinerU if accuracy is weak.
 
 ## 2. Checkpoints, retries and lost data
 
@@ -92,16 +107,33 @@ The agent finds the card, then queries the Parquet file by `table_id`. Markdown 
 | SQL only | Cannot answer narrative questions; filings have no common schema; a table per upload does not scale |
 | Hybrid | More moving parts, and a poor table card can hide a good table. Measured with retrieval checks in the eval set |
 
-## 5. Table analysis
+## 5. Table analysis: SQL through DuckDB
 
-- **Default: read-only SQL through DuckDB** on the selected Parquet files, with file and network access disabled. It is short, checkable, and results can be traced to source cells.
-- **Python/pandas in a sandbox** for work SQL cannot express. **OPEN:** first version or later. It must run in an isolated container with no network, no credentials, and CPU, memory and time limits.
+DuckDB runs inside the `mcp` process. It is not a database server and holds nothing between requests: each query loads only the tables it needs, runs, and is discarded. Memory therefore follows the number of queries running at once, not the number of users or stored tables.
+
+Measured with 2,000 generated tables of 8 to 60 rows:
+
+| | Result |
+|---|---|
+| Storage | 2.8 KB per table, so about 2.8 GB per million tables |
+| Memory of the whole process | 95 MB at 1 query at a time, 112 MB at 8, 199 MB at 32 |
+| Latency p50 / p95 | 24 / 60 ms at 1, 88 / 236 ms at 8, 638 / 987 ms at 32 |
+
+Latency rises once queries outnumber CPU cores, so each replica runs at most 8 at once and we add replicas for more. The timings include some interference from an install running at the same time.
+
+**Controls**
+
+- One read-only `SELECT` per call, 128 MB and one thread per query, and our own timeout.
+- File and network access is disabled, and the settings locked, after the user's tables are loaded. In testing, reading a local file, writing a file and re-enabling access were all refused, and an oversized query failed with an error instead of taking more memory.
+- DuckDB's limit does not cover every allocation, so the container also has a memory limit.
+
+**Why not pandas.** SQL covers what this product needs: comparisons, growth, ratios, ranking, totals, joins across tables and basic statistics. Pandas needs generated Python, and running that safely needs an isolated sandbox. It is deferred until the eval set shows questions SQL cannot answer.
 
 ## 6. Qdrant
 
 - One collection for all users. `user_id` is a keyword index with `is_tenant: true`, which stores each user's points together. Qdrant advises against one collection per tenant.
 - `m: 0` and `payload_m: 16` build search graphs per user instead of one global graph, so search cost follows a user's own data more than total size.
-- Dense and BM25 sparse vectors, merged with reciprocal rank fusion, then reranked. Sparse search helps with exact terms such as "ASC 842". BM25 term statistics are limited to the user's data with Qdrant's `idf` filter.
+- Dense search first. Sparse vectors are kept as an option for exact terms such as "ASC 842", with term statistics limited to the user's data through Qdrant's `idf` filter. They are **not** merged with equal weight by default, because that made results worse in our test (section 10). A reranker or lower sparse weight must beat dense-only search on the eval set first.
 - Payload indexes on `document_id`, element type, and extracted metadata such as company and fiscal year.
 - `qdrant-client` directly instead of `langchain-qdrant`, because we need control of tenant indexes, term statistics and shard keys.
 
@@ -144,24 +176,31 @@ Official `mcp` SDK 2.4 over Streamable HTTP, protocol version 2026-07-28.
 - Tokens must be issued for this server (audience check). The user's API token is not passed through; `ai` obtains a separate one for the MCP server.
 - Our own client is pre-registered. Client ID Metadata Documents are preferred for unknown clients; Dynamic Client Registration is deprecated.
 - Roles: `user` can search and analyse their own documents, `admin` can also see operational data. Scopes are enforced per tool.
-- Identity provider: **OPEN**. Proposed: Keycloak.
+- **Keycloak** handles sign-in, roles and tokens. Its own MCP guide still marks resource indicators (RFC 8707) and Client ID Metadata Documents as experimental. We do not depend on either: our client is pre-registered, and a client scope with an audience mapper ties tokens to the MCP server. Third-party MCP clients would need those features enabled.
 
 ## 10. Models
 
-**Embeddings:** self-hosted through FastEmbed. Start with `nomic-embed-text-v1.5-Q` (Apache-2.0, 768 dimensions, about 130 MB). Compare against Qwen3-Embedding-0.6B (Apache-2.0) on our own eval set. Self-hosting keeps ingestion off API quotas.
+**Embeddings: BGE-M3** (MIT, 1024 dimensions), self-hosted, 8-bit version.
 
-**LLM: OPEN.**
+Measured on the 150 open FinanceBench questions, searching their 168 evidence pages from real filings, with 8-bit models and text cut at 1,024 tokens:
 
-| Option | Limits or price | Fit |
+| | BGE-M3 | Nomic v1.5 |
 |---|---|---|
-| Gemini 3.8 / 3.6 Flash, free | about 5 requests/min, 20/day* | A handful of questions a day |
-| Gemini 3.5 Flash-Lite, free | about 15/min, 500/day* | About 100 questions a day at 5 calls each. Usable for development |
-| Groq gpt-oss-120b, free | 10/min, 100/day, 8K tokens/min | Token limit too small for document context |
-| **GPT-6 Luna, paid** | $0.10 in / $0.50 out per 1M tokens | Structured outputs, tools, streaming and image input. Proposed default |
+| Right page ranked first | 63% | 58% |
+| Right page in top 5 | 95% | 96% |
+| Mean reciprocal rank | 0.766 | 0.730 |
+| Same, with equal-weight BM25 fusion | 0.671 | 0.621 |
+| Pages embedded per second | 1.05 | 2.54 |
+| Time per question | 52 ms | 25 ms |
+| Peak memory | 1.4 GB | 0.75 GB |
 
-*Google shows exact limits only in AI Studio; these are third-party readings.
+BGE-M3 ranks slightly better, is multilingual, and can also produce its own sparse vectors. The quality gap is small and may be partly noise. Its extra cost is modest because parsing takes about 3 s per page and embedding about 1 s. Nomic remains the fallback if memory is the limit. The BM25 figures use untuned settings on whole pages, so sparse search is retested on real chunks.
 
-At an assumed 40K input and 2K output tokens, a question on Luna costs about $0.005. Models are chosen in settings, and the shared rate limiter applies to all of them, so the system can run entirely on a free tier at lower volume.
+Both workers and `mcp` need embeddings. They call one shared embedding service so the model is loaded once.
+
+**LLM: GPT-6 Luna** ($0.10 in / $0.50 out per 1M tokens), which supports structured outputs, tools, streaming and image input. At an assumed 40K input and 2K output tokens, a question costs about $0.005.
+
+The model name comes from settings and all calls pass through the shared rate limiter, with token budgets per user. The brief asks for a design that respects free-tier limits, and the same limiter and budgets provide that. Free tiers were considered and not chosen: Gemini Flash allows about 20 requests a day (third-party reading), and Groq's 8K tokens per minute is too small for document context.
 
 ## 11. Observability and evaluation
 
@@ -176,6 +215,10 @@ The linked datasets need some adaptation:
 - **TeraflopAI/SEC-EDGAR** holds raw filings and extracted text, about 590 GB. **sp500-edgar-10k** holds plain text by section. Neither provides PDFs, so neither has page numbers to cite.
 - **nielsr/docvqa** is not publicly accessible. `lmms-lab-encoder/DocVQA` is.
 
+**Accepted uploads:** PDF and images. An image is wrapped in a one-page PDF, so the viewer and citations work the same way for both.
+
+**HTML filings to PDF:** a preparation script sends the original filing to Gotenberg (MIT), which prints it with Chromium. We tested the Chromium step on a real 10-K from the TeraflopAI set: 328 KB of HTML with 100 tables became a 41-page PDF with selectable text. Page numbers then refer to our PDF, not to SEC page numbers. HTML upload is not offered yet: user HTML can try to reach internal addresses, so the converter would need its network access blocked first.
+
 Plan: take 10-K filings for three companies across fiscal years 2021 and 2022, render the original HTML to PDF, and rasterise some pages to act as scans. Add samples from DocVQA and PubTabNet.
 
 ## 13. Limits
@@ -186,10 +229,10 @@ Proposed defaults, all configurable: 50 MB and 300 pages per file, 20 documents 
 
 The current machine is an M1 with 8 GB of memory. The full stack with Docling models will be tight. Compose profiles let us run ingestion or chat separately, and the worker can run outside Docker during development.
 
-## Open decisions
+## Settled by the owner
 
-1. LLM provider and budget
-2. "OpenAI API schema": OpenAPI documentation, or endpoints compatible with OpenAI clients
-3. Identity provider
-4. File types in the first version
-5. Python sandbox in the first version or later
+- GPT-6 Luna only
+- Keycloak for sign-in and MCP OAuth
+- PDF and image uploads
+- SQL analysis now, pandas later
+- OpenAPI schemas, generated by FastAPI

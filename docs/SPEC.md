@@ -1,6 +1,6 @@
 # Product and engineering spec
 
-This records what the system must do. `ARCHITECTURE.md` records how, and what is still open. Items marked **[brief]** come from `requirements.md`; the rest are additions by the project owner.
+This records what the system must do. `ARCHITECTURE.md` records how. Items marked **[brief]** come from `requirements.md`; the rest are additions by the project owner.
 
 ## Goal
 
@@ -11,6 +11,7 @@ A user uploads complex documents, watches them being processed, then asks questi
 - PDFs with multi-column text, complex tables, charts and scanned pages. **[brief]**
 - Asynchronous, with visible stages and checkpoints. A retry resumes at the failed page, not page 1. **[brief]**
 - Nothing is dropped silently: split tables, bad OCR and unparseable regions are flagged in the UI and logs. **[brief]**
+- Uploads are PDFs and images. HTML filings for the test corpus are converted to PDF beforehand.
 - Open-source parser, with a specialised path only where one parser is not good enough.
 - Reject corrupt or encrypted files and skip blank pages before expensive work.
 - Reuse earlier work at document, page and chunk level, across users. If one page changes, such as a signature page, only that page is processed again.
@@ -20,7 +21,7 @@ A user uploads complex documents, watches them being processed, then asks questi
 
 - Handle both exact numeric lookups and open-ended questions. **[brief]**
 - Tables are stored once in a queryable form, without creating database tables per user or document.
-- Table metadata is searchable, so the agent can find a table and then analyse it with tools.
+- Table metadata is searchable, so the agent can find a table and then analyse it with SQL tools. Python analysis comes later, if evaluation shows a need.
 - Qdrant is the vector store, with per-user filtering, metadata filtering and sparse vectors where they help.
 - Show how latency behaves as data grows, and how the collection is sharded.
 
@@ -37,10 +38,10 @@ A user uploads complex documents, watches them being processed, then asks questi
 ## 4. Services
 
 - Dockerised services: an API service that clients talk to, an AI service behind it, and ingestion workers that scale independently.
-- An MCP server exposes the analysis tools, with OAuth and role-based access.
+- An MCP server exposes the analysis tools, with Keycloak for sign-in, OAuth and role-based access.
 - SSE reports progress for both ingestion and answering.
 - Many users can chat at the same time.
-- Schema-documented APIs.
+- APIs documented with OpenAPI.
 
 ## 5. Observability and evaluation
 
