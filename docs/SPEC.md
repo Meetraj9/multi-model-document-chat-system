@@ -11,7 +11,7 @@ A user uploads complex documents, watches them being processed, then asks questi
 - PDFs with multi-column text, complex tables, charts and scanned pages. **[brief]**
 - Asynchronous, with visible stages and checkpoints. A retry resumes at the failed page, not page 1. **[brief]**
 - Nothing is dropped silently: split tables, bad OCR and unparseable regions are flagged in the UI and logs. **[brief]**
-- Uploads are PDFs and images. HTML filings for the test corpus are converted to PDF beforehand.
+- Uploads are PDFs, images and HTML. HTML is parsed directly, not converted to PDF.
 - Open-source parser, with a specialised path only where one parser is not good enough.
 - Reject corrupt or encrypted files and skip blank pages before expensive work.
 - Reuse earlier work at document, page and chunk level, across users. If one page changes, such as a signature page, only that page is processed again.
