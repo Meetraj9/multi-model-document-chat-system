@@ -6,7 +6,7 @@ Phases 1 to 6 form the **baseline**: upload a document, ask a question, get a ve
 
 | # | Phase | Result | Status |
 |---|---|---|---|
-| 1 | Foundation | A file can be uploaded, queued and inspected by a worker | In progress |
+| 1 | Foundation | A file can be uploaded, queued and inspected by a worker | Done |
 | 2 | Parsing | Every page is parsed, tracked and retried on its own | |
 | 3 | Tables and quality | Tables are queryable, problems are flagged, repeat work is skipped | |
 | 4 | Retrieval | A question finds the right passages and tables | |
@@ -39,7 +39,7 @@ Phases 1 to 6 form the **baseline**: upload a document, ask a question, get a ve
 
 **Tests**
 
-- Unit tests cover logic with real branches. Integration tests use real Postgres, Redis and object storage, not mocks.
+- Unit tests cover logic with real branches. Integration tests use real Postgres, Redis and file storage, not mocks.
 - LLM calls are replaced with recorded responses in tests. Live calls happen only in evaluation runs.
 
 ## Repository layout
@@ -62,19 +62,20 @@ compose.yaml
 
 ## Phase 1: Foundation
 
-**Goal.** Prove the path every later phase depends on: API, database, object storage, queue and worker.
+**Goal.** Prove the path every later phase depends on: API, database, file storage, queue and worker.
 
 **Build**
 
 1. uv workspace with one lockfile, Python 3.13, Ruff, mypy in strict mode and pytest.
-2. `core`: typed settings, async SQLAlchemy sessions, S3 storage client, Taskiq broker on Redis Streams, and the names of queued tasks.
+2. `core`: typed settings, async SQLAlchemy sessions, file storage client, Taskiq broker on Redis Streams, and the names of queued tasks.
 3. First migration: `documents` (id, owner, filename, media type, size, SHA-256, storage key, status, page count, error code and message, timestamps).
 4. API:
    - `POST /documents` checks size and real file type, stores the file, records it and queues inspection
    - `GET /documents` (paged) and `GET /documents/{id}`
    - `GET /health/live` and `GET /health/ready`, where ready checks each dependency
 5. Worker task `documents.inspect`: open the file, count pages, record the result or a specific error.
-6. Compose: Postgres, Redis, SeaweedFS, a one-shot migration job, API and worker. Ports are bound to localhost only.
+6. A periodic sweep that requeues documents whose job was lost or whose worker died, and gives up after a set number of attempts.
+7. Compose: Postgres, Redis, SeaweedFS, a one-shot migration job, API and worker. Ports are bound to localhost only.
 
 **Identity until phase 8.** Requests carry an `X-User-Id` header. It is accepted only when `DEV_AUTH_ENABLED=true`; otherwise every request is refused. All code depends on one `current_user` function, so phase 8 replaces that function only. This is not security, and the app must not be exposed while it is on.
 
@@ -82,7 +83,8 @@ compose.yaml
 
 - File too large, empty, or an unsupported type with a misleading extension
 - Corrupt or password-protected PDF
-- Queue unavailable at upload: the document is marked failed and the caller gets an error
+- Queue unavailable at upload: the upload is still accepted, and queued once the queue returns
+- File storage unavailable: an upload is refused with a clear error and leaves no record; a job already running is retried
 - The same task delivered twice
 - One user requesting another user's document: 404, the same as a missing one
 
@@ -92,6 +94,8 @@ compose.yaml
 - A PDF, an image and an HTML file each go from upload to inspected
 - Each failure case above has a passing test
 - Restarting the worker loses no queued document
+
+**Finished 21 December 2026.** `docker compose up` was run from a clean export, and all 38 tests passed against it: 23 unit tests and 15 against real Postgres, Redis and SeaweedFS. Stopping the worker, killing it mid-job, stopping Redis during an upload and stopping file storage during a job were each tried by hand, and every accepted document completed. The five containers used about 400 MB of memory at rest.
 
 ---
 
@@ -109,7 +113,7 @@ compose.yaml
 4. Docling for PDFs and images, with RapidOCR where needed; Docling's HTML reader with `render_page` for HTML.
 5. Pages queued in small batches, saved individually. When the last page finishes, the document moves on. That check is made under a row lock so it happens once.
 6. Retry policy: temporary errors back off and retry up to a limit; permanent errors fail that page only. If a batch fails, its pages are retried one at a time to isolate the bad one.
-7. A periodic sweep that requeues work whose worker disappeared.
+7. The phase 1 sweep extended to pages.
 8. Progress events in Redis Streams, and `GET /documents/{id}/events` over SSE, with `Last-Event-ID` replay.
 9. `POST /documents/{id}/retry` for failed pages only, and `DELETE /documents/{id}`.
 10. Page images, for the viewer and for HTML pages.
@@ -304,6 +308,7 @@ compose.yaml
 
 - Load tests: ingestion speed with 1, 2 and 4 workers; answer latency with many users; search latency as data grows. Run on a machine with enough capacity, and say which.
 - Failure tests: stop each service during use and record what users see.
+- Access control on file storage, which until then relies on being reachable only from inside the Docker network and this machine.
 - Health checks, resource limits, backups, and deletion of all of a user's data.
 - Hosting is chosen then, based on measured memory and CPU needs.
 - README with setup steps tested on a clean machine, and a final check of `ARCHITECTURE.md` against the code.

@@ -1,0 +1,96 @@
+name: docchat
+
+x-app-environment: &app-environment
+  DATABASE_URL: postgresql+psycopg://docchat:${POSTGRES_PASSWORD:?}@postgres:5432/docchat
+  REDIS_URL: redis://redis:6379/0
+  STORAGE_URL: http://storage:8888
+
+x-app-dependencies: &app-dependencies
+  migrate:
+    condition: service_completed_successfully
+  redis:
+    condition: service_healthy
+  storage:
+    condition: service_healthy
+
+services:
+  postgres:
+    image: postgres:18.7-alpine
+    environment:
+      POSTGRES_DB: docchat
+      POSTGRES_USER: docchat
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?}
+    ports: ["127.0.0.1:${POSTGRES_PORT:-55432}:5432"]
+    volumes: ["postgres:/var/lib/postgresql"]
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U docchat -d docchat"]
+      interval: 3s
+      retries: 20
+    mem_limit: 384m
+
+  redis:
+    image: redis:8.8.6-alpine
+    command: ["redis-server", "--appendonly", "yes"]
+    ports: ["127.0.0.1:${REDIS_PORT:-56379}:6379"]
+    volumes: ["redis:/data"]
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 3s
+      retries: 20
+    mem_limit: 128m
+
+  storage:
+    image: chrislusf/seaweedfs:4.59
+    command: ["server", "-dir=/data", "-filer", "-ip=storage", "-ip.bind=0.0.0.0"]
+    ports: ["127.0.0.1:${STORAGE_PORT:-58888}:8888"]
+    volumes: ["storage:/data"]
+    healthcheck:
+      test: ["CMD-SHELL", "wget -q -O /dev/null http://127.0.0.1:8888/healthz"]
+      interval: 3s
+      retries: 30
+    mem_limit: 512m
+
+  migrate:
+    build: &api-build
+      context: .
+      args:
+        PACKAGE: docchat-api
+    image: docchat-api
+    command: ["python", "-m", "docchat_core.migrate"]
+    environment: *app-environment
+    depends_on:
+      postgres:
+        condition: service_healthy
+
+  api:
+    build: *api-build
+    image: docchat-api
+    command: ["uvicorn", "--factory", "docchat_api.main:create_app", "--host", "0.0.0.0"]
+    environment:
+      <<: *app-environment
+      DEV_AUTH_ENABLED: ${DEV_AUTH_ENABLED:-false}
+    ports: ["127.0.0.1:${API_PORT:-8000}:8000"]
+    depends_on: *app-dependencies
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health/live')"]
+      interval: 10s
+      start_period: 20s
+    restart: unless-stopped
+    mem_limit: 256m
+
+  worker:
+    build:
+      context: .
+      args:
+        PACKAGE: docchat-worker
+    image: docchat-worker
+    command: ["taskiq", "worker", "docchat_worker.main:broker", "--workers", "1", "--max-async-tasks", "4"]
+    environment: *app-environment
+    depends_on: *app-dependencies
+    restart: unless-stopped
+    mem_limit: 512m
+
+volumes:
+  postgres:
+  redis:
+  storage:

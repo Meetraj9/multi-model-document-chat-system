@@ -1,0 +1,48 @@
+import asyncio
+from collections.abc import AsyncIterator
+from uuid import uuid4
+
+import pytest
+from alembic import command
+from docchat_core.database import SessionFactory, create_engine, create_session_factory
+from docchat_core.migrate import alembic_config
+from docchat_core.settings import CoreSettings
+from docchat_core.storage import FileStorage
+from pydantic import PostgresDsn
+from sqlalchemy import text
+
+
+@pytest.fixture(scope="session")
+def settings() -> CoreSettings:
+    return CoreSettings()
+
+
+@pytest.fixture(scope="session")
+async def storage(settings: CoreSettings) -> AsyncIterator[FileStorage]:
+    storage = FileStorage(settings.storage_url, settings.storage_timeout_seconds)
+    yield storage
+    await storage.close()
+
+
+@pytest.fixture(scope="session")
+async def database_url(settings: CoreSettings) -> AsyncIterator[PostgresDsn]:
+    # A separate database, so the running worker's sweep cannot touch test rows.
+    name = f"test_{uuid4().hex}"
+    admin = create_engine(settings.database_url).execution_options(isolation_level="AUTOCOMMIT")
+    async with admin.connect() as connection:
+        await connection.execute(text(f"CREATE DATABASE {name}"))
+    yield PostgresDsn(str(settings.database_url).rsplit("/", 1)[0] + f"/{name}")
+    async with admin.connect() as connection:
+        await connection.execute(text(f"DROP DATABASE {name} WITH (FORCE)"))
+    await admin.dispose()
+
+
+@pytest.fixture(scope="session")
+async def sessions(database_url: PostgresDsn) -> AsyncIterator[SessionFactory]:
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setenv("DATABASE_URL", str(database_url))
+        await asyncio.to_thread(command.upgrade, alembic_config(), "head")
+        await asyncio.to_thread(command.check, alembic_config())
+    engine = create_engine(database_url)
+    yield create_session_factory(engine)
+    await engine.dispose()

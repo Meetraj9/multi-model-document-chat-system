@@ -1,13 +1,13 @@
 # Architecture and trade-offs
 
-Status: **agreed design, 21 December 2026**. Not implemented yet. Measurements marked "measured" were taken that day on an 8 GB Apple M1 that was already short of memory, so treat them as a slow-side baseline, not server figures.
+Status: **agreed design, 21 December 2026**. Built phase by phase; `docs/PLAN.md` shows progress. Measurements marked "measured" were taken that day on an 8 GB Apple M1 that was already short of memory, so treat them as a slow-side baseline, not server figures.
 
 ## Shape
 
 ```
-browser -> api -> Redis queue -> ingestion workers -> Postgres, object storage, Qdrant
+browser -> api -> Redis queue -> ingestion workers -> Postgres, file storage, Qdrant
             |
-            +--> ai (agent) -> mcp (tools) -> Postgres, object storage, Qdrant
+            +--> ai (agent) -> mcp (tools) -> Postgres, file storage, Qdrant
                     |
                     +--> LLM provider
 
@@ -36,8 +36,6 @@ MLflow receives traces from the workers, ai and mcp.
 | MinerU 4.4 | Apache-2.0 plus terms | Strong published scores. Needs visible attribution in online services, and a paid licence above 100M users or $20M monthly revenue. |
 | PaddleOCR-VL | Apache-2.0 | Strong published scores. Best suited to GPU serving. |
 | Unstructured 0.27 | Apache-2.0 | Broad file support. Not benchmarked here. |
-
-MinIO is object storage, not a parser; see section 7.
 
 **Async.** Docling's converter is a blocking, CPU-heavy call, so workers run it in separate processes. The API stays responsive because it only queues the work. `docling-serve` does offer async jobs with a Redis queue, but tracks jobs per conversion request. We need checkpoints per page, so we call the library directly with `page_range`.
 
@@ -93,7 +91,7 @@ Parsed output is shared internally, but each user gets their own document record
 
 **Tables** are stored once and used three ways:
 
-1. **Parquet in object storage:** the exact cells, with parsed numbers, units, scale and cell positions.
+1. **Parquet in file storage:** the exact cells, with parsed numbers, units, scale and cell positions.
 2. **One shared Postgres catalog:** a row per table with owner, document, pages, columns, units and quality flags.
 3. **A searchable card in Qdrant:** title, headers, row labels and units, with the `table_id`.
 
@@ -143,9 +141,9 @@ Latency rises once queries outnumber CPU cores, so each replica runs at most 8 a
 
 ## 7. Queue, events and files
 
-- **Taskiq with Redis** for jobs: async-native, and Redis is already needed for rate limits and events. Postgres remains the source of truth.
+- **Taskiq with Redis** for jobs: async-native, and Redis is already needed for rate limits and events. Postgres remains the source of truth, and a sweep in the worker requeues anything stuck. This is needed: `taskiq-redis` 1.2 reclaims a dead worker's jobs only after another new job arrives, so on a quiet system they would wait indefinitely.
 - **Redis Streams for SSE.** Events have ids, so a browser reconnecting with `Last-Event-ID` receives what it missed from any API replica.
-- **SeaweedFS** for files, through the S3 API. MinIO's community repository was archived in April 2026, so security fixes are no longer assured. Using only S3 calls keeps a move to S3 or R2 to a settings change.
+- **SeaweedFS** (Apache-2.0, self-hosted, free) for uploaded files, page images and table files, through its own HTTP API. A plain folder would be simpler, but API and worker replicas on different machines could not share it, and Postgres would grow large and slow to back up.
 
 ## 8. Agent, citations and guardrails
 
@@ -218,7 +216,7 @@ The linked datasets need some adaptation:
 
 **Accepted uploads:** PDF, images and HTML. An image is wrapped in a one-page PDF, so it uses the same viewer as PDFs.
 
-**HTML is parsed directly, with no PDF conversion.** Docling's default HTML reader is fast but returns no page numbers or positions, so citations could not point anywhere. With `render_page=True` it lays the page out in headless Chromium and returns both. Measured on a real 10-K from TeraflopAI/SEC-EDGAR:
+**HTML is parsed directly.** Docling's default HTML reader is fast but returns no page numbers or positions, so citations could not point anywhere. With `render_page=True` it lays the page out in headless Chromium and returns both. Measured on a real 10-K from TeraflopAI/SEC-EDGAR:
 
 | | Default | `render_page` |
 |---|---|---|
@@ -241,15 +239,3 @@ Cells are read from the HTML itself, so there is no OCR or table-detection error
 ## 13. Limits
 
 Proposed defaults, all configurable: 50 MB and 300 pages per file, 20 documents per user, 500 new pages per user per day, 2 concurrent ingestions, 20 questions per hour.
-
-## 14. Development machine
-
-The current machine is an M1 with 8 GB of memory. The full stack with Docling models will be tight. Compose profiles let us run ingestion or chat separately, and the worker can run outside Docker during development.
-
-## Settled by the owner
-
-- GPT-6 Luna only
-- Keycloak for sign-in and MCP OAuth
-- PDF and image uploads, plus HTML through Docling's own reader
-- SQL analysis now, pandas later
-- OpenAPI schemas, generated by FastAPI
