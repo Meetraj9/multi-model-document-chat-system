@@ -12,12 +12,15 @@ from sqlalchemy import (
     Index,
     String,
     Text,
+    false,
     func,
 )
 from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.orm import Mapped, mapped_column
 
+from docchat_core.content import ElementContent, ElementKind, Region, TableGrid
 from docchat_core.database import Base
+from docchat_core.issues import IssueKind, Severity
 
 
 class MediaType(StrEnum):
@@ -32,6 +35,7 @@ class DocumentStatus(StrEnum):
     UPLOADED = "uploaded"
     INSPECTING = "inspecting"
     PARSING = "parsing"
+    BUILDING_TABLES = "building_tables"
     COMPLETED = "completed"
     COMPLETED_WITH_ISSUES = "completed_with_issues"
     FAILED = "failed"
@@ -56,19 +60,6 @@ class PageMethod(StrEnum):
     BLANK = "blank"
 
 
-class ElementKind(StrEnum):
-    HEADING = "heading"
-    TEXT = "text"
-    LIST_ITEM = "list_item"
-    TABLE = "table"
-    FIGURE = "figure"
-    CAPTION = "caption"
-    CODE = "code"
-    FORMULA = "formula"
-    PAGE_HEADER = "page_header"
-    PAGE_FOOTER = "page_footer"
-
-
 def _string_enum(enum: type[StrEnum]) -> Enum:
     return Enum(
         enum,
@@ -84,6 +75,7 @@ class Document(Base):
     __table_args__ = (
         Index("ix_documents_owner_created", "owner_id", "created_at"),
         Index("ix_documents_status_updated", "status", "updated_at"),
+        Index("ix_documents_sha256", "sha256"),
     )
 
     id: Mapped[UUID] = mapped_column(primary_key=True, default=uuid4)
@@ -97,6 +89,7 @@ class Document(Base):
     )
     attempts: Mapped[int] = mapped_column(default=0)
     page_count: Mapped[int | None]
+    parser_version: Mapped[str | None] = mapped_column(String(64))
     error_code: Mapped[str | None] = mapped_column(String(64))
     error_message: Mapped[str | None] = mapped_column(Text)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
@@ -111,7 +104,10 @@ class Document(Base):
 
 class Page(Base):
     __tablename__ = "pages"
-    __table_args__ = (Index("ix_pages_status_updated", "status", "updated_at"),)
+    __table_args__ = (
+        Index("ix_pages_status_updated", "status", "updated_at"),
+        Index("ix_pages_content_key", "content_key"),
+    )
 
     document_id: Mapped[UUID] = mapped_column(
         ForeignKey("documents.id", ondelete="CASCADE"), primary_key=True
@@ -122,7 +118,15 @@ class Page(Base):
     method: Mapped[PageMethod | None] = mapped_column(_string_enum(PageMethod))
     width: Mapped[float | None]
     height: Mapped[float | None]
+    # Identifies what the page shows, so that an equal page need not be parsed again.
+    content_key: Mapped[str | None] = mapped_column(String(64))
     ocr_confidence: Mapped[float | None]
+    source_dpi: Mapped[float | None]
+    text_coverage: Mapped[float | None]
+    # Degrees by which the text on the page is turned from upright.
+    rotation: Mapped[int] = mapped_column(default=0, server_default="0")
+    unread: Mapped[list[dict[str, Any]]] = mapped_column(JSONB, default=list)
+    reused: Mapped[bool] = mapped_column(default=False, server_default=false())
     duration_ms: Mapped[int | None]
     error_code: Mapped[str | None] = mapped_column(String(64))
     error_message: Mapped[str | None] = mapped_column(Text)
@@ -158,6 +162,50 @@ class Element(Base):
     bottom: Mapped[float]
     table: Mapped[dict[str, Any] | None] = mapped_column(JSONB)
 
+    @property
+    def content(self) -> ElementContent:
+        return ElementContent(
+            kind=self.kind,
+            heading_level=self.heading_level,
+            text=self.text,
+            region=Region(left=self.left, top=self.top, right=self.right, bottom=self.bottom),
+            table=TableGrid.model_validate(self.table) if self.table else None,
+        )
+
+
+class Table(Base):
+    __tablename__ = "tables"
+    __table_args__ = (Index("ix_tables_document_position", "document_id", "position"),)
+
+    id: Mapped[UUID] = mapped_column(primary_key=True)
+    document_id: Mapped[UUID] = mapped_column(ForeignKey("documents.id", ondelete="CASCADE"))
+    position: Mapped[int]
+    title: Mapped[str | None] = mapped_column(Text)
+    context: Mapped[str | None] = mapped_column(Text)
+    columns: Mapped[list[dict[str, Any]]] = mapped_column(JSONB)
+    places: Mapped[list[dict[str, Any]]] = mapped_column(JSONB)
+    row_count: Mapped[int]
+    scale: Mapped[int | None] = mapped_column(BigInteger)
+    flags: Mapped[list[str]] = mapped_column(JSONB)
+
+    @property
+    def values_key(self) -> str:
+        return table_values_key(self.document_id, self.id)
+
+
+class DocumentIssue(Base):
+    __tablename__ = "issues"
+
+    document_id: Mapped[UUID] = mapped_column(
+        ForeignKey("documents.id", ondelete="CASCADE"), primary_key=True
+    )
+    position: Mapped[int] = mapped_column(primary_key=True)
+    kind: Mapped[IssueKind] = mapped_column(_string_enum(IssueKind))
+    severity: Mapped[Severity] = mapped_column(_string_enum(Severity))
+    message: Mapped[str] = mapped_column(Text)
+    page: Mapped[int | None]
+    region: Mapped[dict[str, Any] | None] = mapped_column(JSONB)
+
 
 def document_prefix(document_id: UUID) -> str:
     return f"documents/{document_id}"
@@ -165,3 +213,7 @@ def document_prefix(document_id: UUID) -> str:
 
 def page_image_key(document_id: UUID, number: int) -> str:
     return f"{document_prefix(document_id)}/pages/{number}.webp"
+
+
+def table_values_key(document_id: UUID, table_id: UUID) -> str:
+    return f"{document_prefix(document_id)}/tables/{table_id}.parquet"

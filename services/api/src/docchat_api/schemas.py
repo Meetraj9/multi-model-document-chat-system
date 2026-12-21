@@ -1,8 +1,10 @@
 from datetime import datetime
 from uuid import UUID
 
-from docchat_core.content import ElementContent
+from docchat_core.content import ElementContent, Region
 from docchat_core.documents import DocumentStatus, MediaType, PageMethod, PageStatus
+from docchat_core.issues import IssueKind, Severity
+from docchat_core.tables import TableColumn, TableFlag, TablePlace, TableValue
 from pydantic import BaseModel, ConfigDict
 
 
@@ -48,6 +50,35 @@ class PageResponse(BaseModel):
 class PageContentResponse(BaseModel):
     page: PageResponse
     elements: list[ElementContent]
+
+
+class TableResponse(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
+    id: UUID
+    title: str | None
+    context: str | None
+    columns: list[TableColumn]
+    places: list[TablePlace]
+    row_count: int
+    # What the text says the numbers are counted in, such as 1000000. Values are as printed.
+    scale: int | None
+    flags: list[TableFlag]
+
+
+class TableContentResponse(BaseModel):
+    table: TableResponse
+    values: list[TableValue]
+
+
+class IssueResponse(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
+    kind: IssueKind
+    severity: Severity
+    message: str
+    page: int | None
+    region: Region | None
 
 
 class ErrorResponse(BaseModel):

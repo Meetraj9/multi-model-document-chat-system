@@ -1,6 +1,19 @@
+from enum import StrEnum
+
 from pydantic import BaseModel
 
-from docchat_core.documents import ElementKind
+
+class ElementKind(StrEnum):
+    HEADING = "heading"
+    TEXT = "text"
+    LIST_ITEM = "list_item"
+    TABLE = "table"
+    FIGURE = "figure"
+    CAPTION = "caption"
+    CODE = "code"
+    FORMULA = "formula"
+    PAGE_HEADER = "page_header"
+    PAGE_FOOTER = "page_footer"
 
 
 class Region(BaseModel):
@@ -16,7 +29,8 @@ class TableCell(BaseModel):
     row_span: int
     column_span: int
     text: str
-    is_header: bool
+    is_column_header: bool
+    is_row_header: bool
     region: Region | None
 
 

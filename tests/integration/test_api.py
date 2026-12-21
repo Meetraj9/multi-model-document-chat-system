@@ -13,6 +13,7 @@ from httpx import AsyncClient
 from PIL import Image
 
 API_URL = os.environ.get("API_URL", "http://127.0.0.1:8000")
+PATHS = ("", "/pages", "/pages/1", "/pages/1/image", "/tables", "/issues", "/events")
 TERMINAL_STATUSES = {"completed", "completed_with_issues", "failed"}
 
 
@@ -141,18 +142,36 @@ async def read_events(
 
 
 async def test_page_content_and_image_can_be_read(client: AsyncClient) -> None:
-    html = b"<!doctype html><h1>Plan</h1><table><tr><th>Item</th></tr><tr><td><b>Pump</b></td></tr>"
+    html = (
+        b"<!doctype html><h1>Plan</h1><table><tr><th>Item</th><th>Mass</th></tr>"
+        b"<tr><td><b>Pump</b></td><td>1.5</td></tr><tr><td>Valve</td><td>(2.5)</td></tr></table>"
+    )
     url = f"/documents/{(await upload_and_wait(client, html, 'plan.html'))['id']}/pages"
     (summary,) = (await client.get(url)).json()
     assert (summary["status"], summary["method"]) == ("parsed", "html")
 
     elements = (await client.get(f"{url}/1")).json()["elements"]
     assert [element["kind"] for element in elements] == ["heading", "table"]
-    assert [cell["text"] for cell in elements[1]["table"]["cells"]] == ["Item", "Pump"]
+    assert [cell["text"] for cell in elements[1]["table"]["cells"]] == [
+        "Item",
+        "Mass",
+        "Pump",
+        "1.5",
+        "Valve",
+        "(2.5)",
+    ]
     for element in elements:
         region = element["region"]
         assert 0 <= region["left"] < region["right"] <= 1
         assert 0 <= region["top"] < region["bottom"] <= 1
+
+    tables = f"/documents/{url.split('/')[2]}/tables"
+    (table,) = (await client.get(tables)).json()
+    values = (await client.get(f"{tables}/{table['id']}")).json()["values"]
+    assert [column["name"] for column in table["columns"]] == ["Item", "Mass"]
+    assert [value["value"] for value in values if value["column"] == 1] == [1.5, -2.5]
+    assert (await client.get(f"{tables}/{uuid4()}")).status_code == 404
+    assert (await client.get(f"/documents/{url.split('/')[2]}/issues")).json() == []
 
     image = await client.get(f"{url}/1/image")
     assert image.headers["content-type"] == "image/webp"
@@ -185,15 +204,16 @@ async def test_a_finished_document_has_nothing_to_retry(client: AsyncClient) -> 
 async def test_a_deleted_document_is_gone(client: AsyncClient) -> None:
     url = f"/documents/{(await upload_and_wait(client, pdf_bytes(1), 'a.pdf'))['id']}"
     assert (await client.delete(url)).status_code == 204
-    for path in ("", "/pages", "/pages/1", "/pages/1/image", "/events"):
+    for path in PATHS:
         assert (await client.get(url + path)).status_code == 404
 
 
 async def test_other_users_cannot_reach_any_document_route(client: AsyncClient) -> None:
     url = f"/documents/{(await upload_and_wait(client, pdf_bytes(1), 'a.pdf'))['id']}"
     other = {"X-User-Id": f"user-{uuid4()}"}
-    for path in ("", "/pages", "/pages/1", "/pages/1/image", "/events"):
+    for path in PATHS:
         assert (await client.get(url + path, headers=other)).status_code == 404
+    assert (await client.get(f"{url}/tables/{uuid4()}", headers=other)).status_code == 404
     assert (await client.post(f"{url}/retry", headers=other)).status_code == 404
     assert (await client.delete(url, headers=other)).status_code == 404
     assert (await client.get(url)).status_code == 200

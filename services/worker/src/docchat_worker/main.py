@@ -15,6 +15,7 @@ from taskiq import Context, TaskiqDepends, TaskiqEvents, TaskiqState
 
 from docchat_worker.ingestion import Ingestion
 from docchat_worker.parsing import PageParser
+from docchat_worker.reuse import PageReuse
 from docchat_worker.settings import WorkerSettings
 
 logger = logging.getLogger(__name__)
@@ -46,14 +47,16 @@ async def startup(state: TaskiqState) -> None:
     state.storage = FileStorage(settings.storage_url, settings.storage_timeout_seconds)
     # PDFium is not thread-safe, so all file work runs on a single thread.
     state.executor = ThreadPoolExecutor(max_workers=1)
+    sessions = create_session_factory(state.engine)
     state.ingestion = Ingestion(
         settings=settings,
-        sessions=create_session_factory(state.engine),
+        sessions=sessions,
         storage=state.storage,
         events=IngestionEvents(state.redis),
         broker=broker,
         parser=PageParser(settings),
         executor=state.executor,
+        reuse=PageReuse(sessions, state.storage),
     )
     await asyncio.get_running_loop().run_in_executor(
         state.executor, state.ingestion.parser.load_models
@@ -82,3 +85,8 @@ async def parse_pages(
     document_id: UUID, numbers: list[int], context: Annotated[Context, TaskiqDepends()]
 ) -> None:
     await context.state.ingestion.parse_pages(document_id, numbers)
+
+
+@broker.task(task_name=TaskName.BUILD_TABLES)
+async def build_tables(document_id: UUID, context: Annotated[Context, TaskiqDepends()]) -> None:
+    await context.state.ingestion.build_tables(document_id)

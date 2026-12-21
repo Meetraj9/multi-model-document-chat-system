@@ -1,17 +1,23 @@
+import hashlib
 import logging
 import math
+import re
+from collections import Counter
 from collections.abc import Iterable, Iterator
-from dataclasses import dataclass
+from dataclasses import dataclass, field
+from importlib.metadata import version
 from io import BytesIO
 from itertools import groupby
 from pathlib import Path
 
 import pypdfium2 as pdfium
-from docchat_core.content import ElementContent, Region, TableCell, TableGrid
-from docchat_core.documents import ElementKind, MediaType, PageMethod
+import pypdfium2.raw as pdfium_raw
+from docchat_core.content import ElementContent, ElementKind, Region, TableCell, TableGrid
+from docchat_core.documents import MediaType, PageMethod
 from docling.datamodel.accelerator_options import AcceleratorDevice, AcceleratorOptions
 from docling.datamodel.backend_options import HTMLBackendOptions
 from docling.datamodel.base_models import InputFormat
+from docling.datamodel.base_models import Page as DoclingPage
 from docling.datamodel.document import ConversionResult
 from docling.datamodel.pipeline_options import PdfPipelineOptions, RapidOcrOptions
 from docling.document_converter import (
@@ -34,10 +40,15 @@ from docling_core.types.doc import (
 from PIL import Image, ImageSequence
 
 from docchat_worker.settings import WorkerSettings
+from docchat_worker.unread import find_unread_text
 
 logger = logging.getLogger(__name__)
 
+# Raise this when a change here alters stored pages, so that older results are not reused.
+_REVISION = 1
+
 _INK_CONTRAST = 32
+_LONG_PAGE_EDGE_INCHES = 11
 
 _KINDS = {
     DocItemLabel.TITLE: ElementKind.HEADING,
@@ -63,17 +74,24 @@ class ParsedPage:
     height: float
     image: bytes
     elements: list[ElementContent]
+    content_key: str | None = None
     ocr_confidence: float | None = None
-
-    @property
-    def is_unexpectedly_empty(self) -> bool:
-        return not self.elements and self.method in (PageMethod.DIGITAL, PageMethod.OCR)
+    source_dpi: float | None = None
+    text_coverage: float | None = None
+    rotation: int = 0
+    unread: list[Region] = field(default_factory=list)
 
 
 @dataclass(frozen=True)
-class _PagePreview:
+class PagePreview:
     image: Image.Image
-    has_text: bool
+    text: str
+    content_key: str
+    source_dpi: float | None
+
+    @property
+    def has_text(self) -> bool:
+        return bool(self.text.strip())
 
 
 class PageParser:
@@ -81,9 +99,11 @@ class PageParser:
         self._settings = settings
         paged = PdfPipelineOptions(
             artifacts_path=settings.model_dir,
-            ocr_options=RapidOcrOptions(),
+            # Judging the direction of single lines turns short numbers such as "-7" upside down.
+            ocr_options=RapidOcrOptions(use_cls=False, detect_orientation=True),
             document_timeout=settings.parse_timeout_seconds,
             generate_page_images=True,
+            generate_parsed_pages=True,
             images_scale=settings.page_image_scale,
             accelerator_options=AcceleratorOptions(
                 num_threads=settings.parser_threads, device=AcceleratorDevice.CPU
@@ -104,18 +124,35 @@ class PageParser:
     def load_models(self) -> None:
         self._converter.initialize_pipeline(InputFormat.PDF)
 
-    def parse(self, path: Path, media_type: MediaType, numbers: list[int]) -> list[ParsedPage]:
+    @property
+    def version(self) -> str:
+        return f"{version('docling')}/{_REVISION}/{self._settings.page_image_scale}"
+
+    def preview(
+        self, path: Path, media_type: MediaType, numbers: list[int]
+    ) -> dict[int, PagePreview]:
+        """Pages that cannot be opened are left out. HTML has no pages until it is parsed."""
+        match media_type:
+            case MediaType.HTML:
+                return {}
+            case MediaType.PDF:
+                return self._preview_pdf(path, numbers)
+            case _:
+                return self._preview_image(path, numbers)
+
+    def parse(
+        self, path: Path, media_type: MediaType, previews: dict[int, PagePreview]
+    ) -> list[ParsedPage]:
         if media_type is MediaType.HTML:
             return self._convert(path, None, {})
 
-        previews = _previews(path, media_type, numbers)
         blank = {
             number
             for number, preview in previews.items()
             if not preview.has_text
             and _ink_ratio(preview.image) <= self._settings.blank_page_max_ink_ratio
         }
-        pages = [_blank_page(number, previews[number].image) for number in blank]
+        pages = [_blank_page(number, previews[number]) for number in blank]
         for run in _contiguous_runs(previews.keys() - blank):
             parsed = self._convert(path, run, previews)
             pages += parsed
@@ -127,7 +164,7 @@ class PageParser:
         return sorted(pages, key=lambda page: page.number)
 
     def _convert(
-        self, path: Path, run: list[int] | None, previews: dict[int, _PagePreview]
+        self, path: Path, run: list[int] | None, previews: dict[int, PagePreview]
     ) -> list[ParsedPage]:
         try:
             if run is None:
@@ -143,57 +180,147 @@ class PageParser:
             logger.warning("Parser error on pages %s: %s", run or "all", error.error_message)
 
         elements = _elements_by_page(result.document)
+        scanned = {page.page_no: page for page in result.pages}
         pages = []
         for number, page in result.document.pages.items():
             if page.image is None or page.image.pil_image is None:
                 continue
-            if run is None:
-                method = PageMethod.HTML
-            elif previews[number].has_text:
-                method = PageMethod.DIGITAL
+            found = elements.get(number, [])
+            preview = previews.get(number)
+            if preview is None:
+                method, source_text = PageMethod.HTML, ""
+            elif preview.has_text:
+                method, source_text = PageMethod.DIGITAL, preview.text
             else:
-                method = PageMethod.OCR
+                method, source_text = PageMethod.OCR, _recognised_text(scanned.get(number))
             pages.append(
                 ParsedPage(
                     number=number,
                     method=method,
                     width=page.size.width,
                     height=page.size.height,
-                    image=_encode(page.image.pil_image),
-                    elements=elements.get(number, []),
+                    image=_encode(preview.image if preview else page.image.pil_image),
+                    elements=found,
+                    content_key=preview.content_key if preview else None,
                     ocr_confidence=_ocr_confidence(result, number),
+                    source_dpi=preview.source_dpi if preview else None,
+                    text_coverage=_text_coverage(source_text, found),
+                    rotation=_rotation(scanned.get(number)),
+                    unread=_unread_text(preview, scanned.get(number), found) if preview else [],
                 )
             )
         return pages
 
-
-def _previews(path: Path, media_type: MediaType, numbers: list[int]) -> dict[int, _PagePreview]:
-    if media_type is MediaType.PDF:
+    def _preview_pdf(self, path: Path, numbers: list[int]) -> dict[int, PagePreview]:
+        previews = {}
         with pdfium.PdfDocument(path) as pdf:
-            previews = {}
+            # Without this, the values typed into a form are missing from the rendered page.
+            pdf.init_forms()
             for number in numbers:
                 try:
-                    previews[number] = _pdf_preview(pdf, number)
+                    page = pdf[number - 1]
+                    text = page.get_textpage().get_text_range()
+                    image = page.render(scale=self._settings.page_image_scale).to_pil()
+                    dpi = None if text.strip() else _scan_dpi(page)
                 except pdfium.PdfiumError:
                     logger.warning("Page %d cannot be opened", number, exc_info=True)
-            return previews
-    with Image.open(path) as image:
-        frames = {
-            number: frame.convert("L")
-            for number, frame in enumerate(ImageSequence.Iterator(image), start=1)
-            if number in numbers
-        }
-    return {number: _PagePreview(frame, has_text=False) for number, frame in frames.items()}
+                    continue
+                previews[number] = self._make_preview(image.convert("RGB"), text, dpi)
+        return previews
+
+    def _preview_image(self, path: Path, numbers: list[int]) -> dict[int, PagePreview]:
+        with Image.open(path) as image:
+            return {
+                number: self._make_preview(
+                    frame.convert("RGB"), "", max(frame.size) / _LONG_PAGE_EDGE_INCHES
+                )
+                for number, frame in enumerate(ImageSequence.Iterator(image), start=1)
+                if number in numbers
+            }
+
+    def _make_preview(self, image: Image.Image, text: str, dpi: float | None) -> PagePreview:
+        digest = hashlib.sha256(f"{self.version}|{image.size}|{len(text)}|{text}".encode())
+        digest.update(image.tobytes())
+        return PagePreview(image=image, text=text, content_key=digest.hexdigest(), source_dpi=dpi)
 
 
-def _pdf_preview(pdf: pdfium.PdfDocument, number: int) -> _PagePreview:
-    page = pdf[number - 1]
-    has_text = bool(page.get_textpage().get_text_range().strip())
-    return _PagePreview(page.render(grayscale=True).to_pil(), has_text)
+def _scan_dpi(page: pdfium.PdfPage) -> float | None:
+    """Resolution of the largest image on the page, which on a scan is the page itself."""
+    densities = []
+    for image in page.get_objects(filter=[pdfium_raw.FPDF_PAGEOBJ_IMAGE]):
+        left, bottom, right, top = image.get_bounds()
+        area = (right - left) * (top - bottom)
+        if area > 0:
+            pixels = math.prod(image.get_px_size())
+            densities.append((area, math.sqrt(pixels / area) * 72))
+    return max(densities)[1] if densities else None
+
+
+def _recognised_text(page: DoclingPage | None) -> str:
+    if page is None or page.parsed_page is None:
+        return ""
+    return " ".join(cell.text for cell in page.parsed_page.textline_cells)
+
+
+def _rotation(page: DoclingPage | None) -> int:
+    """How far most of the text is turned, in quarter turns given as degrees."""
+    if page is None or page.parsed_page is None:
+        return 0
+    turns: Counter[int] = Counter()
+    for cell in page.parsed_page.textline_cells:
+        turns[round(cell.rect.angle_360 / 90) * 90 % 360] += len(cell.text)
+    return turns.most_common(1)[0][0] if turns else 0
+
+
+def _unread_text(
+    preview: PagePreview, page: DoclingPage | None, elements: list[ElementContent]
+) -> list[Region]:
+    if page is None or page.parsed_page is None or page.size is None:
+        return []
+    height, width = page.size.height, page.size.width
+    boxes = []
+    recognised = []
+    for cell in page.parsed_page.textline_cells:
+        box = cell.rect.to_bounding_box().to_top_left_origin(height)
+        region = Region(
+            left=box.l / width, top=box.t / height, right=box.r / width, bottom=box.b / height
+        )
+        boxes.append(region)
+        if cell.from_ocr:
+            recognised.append(region)
+    if preview.has_text:
+        # Text taken from the file itself is complete, so only recognised tables are checked.
+        areas = [
+            element.region
+            for element in elements
+            if element.table and any(_contains(element.region, region) for region in recognised)
+        ]
+    else:
+        areas = [Region(left=0, top=0, right=1, bottom=1)]
+    pictures = [element.region for element in elements if element.kind is ElementKind.FIGURE]
+    return find_unread_text(preview.image, areas, boxes, pictures) if areas else []
+
+
+def _contains(outer: Region, inner: Region) -> bool:
+    x, y = (inner.left + inner.right) / 2, (inner.top + inner.bottom) / 2
+    return outer.left <= x <= outer.right and outer.top <= y <= outer.bottom
+
+
+def _text_coverage(source: str, elements: list[ElementContent]) -> float | None:
+    """The share of the page's words that were kept in an element."""
+    expected = Counter(_words(source))
+    if not expected:
+        return None
+    kept = Counter(word for element in elements for word in _words(element.text))
+    return (expected & kept).total() / expected.total()
+
+
+def _words(text: str) -> list[str]:
+    return re.findall(r"\w+", text.lower())
 
 
 def _ink_ratio(image: Image.Image) -> float:
-    histogram = image.histogram()
+    histogram = image.convert("L").histogram()
     background = max(range(len(histogram)), key=histogram.__getitem__)
     ink = sum(
         count for level, count in enumerate(histogram) if abs(level - background) > _INK_CONTRAST
@@ -201,14 +328,15 @@ def _ink_ratio(image: Image.Image) -> float:
     return ink / sum(histogram)
 
 
-def _blank_page(number: int, image: Image.Image) -> ParsedPage:
+def _blank_page(number: int, preview: PagePreview) -> ParsedPage:
     return ParsedPage(
         number=number,
         method=PageMethod.BLANK,
-        width=image.width,
-        height=image.height,
-        image=_encode(image),
+        width=preview.image.width,
+        height=preview.image.height,
+        image=_encode(preview.image),
         elements=[],
+        content_key=preview.content_key,
     )
 
 
@@ -303,7 +431,8 @@ def _table(document: DoclingDocument, item: TableItem, number: int) -> TableGrid
                 row_span=cell.row_span,
                 column_span=cell.col_span,
                 text=_clean(cell.text),
-                is_header=cell.column_header or cell.row_header,
+                is_column_header=cell.column_header,
+                is_row_header=cell.row_header,
                 region=_region(document, number, cell.bbox) if cell.bbox else None,
             )
             for cell in item.data.table_cells

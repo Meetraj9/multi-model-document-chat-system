@@ -11,6 +11,7 @@ from docchat_core.settings import CoreSettings
 class TaskName(StrEnum):
     PROCESS_DOCUMENT = "documents.process"
     PARSE_PAGES = "documents.parse_pages"
+    BUILD_TABLES = "documents.build_tables"
 
 
 def create_broker(settings: CoreSettings) -> RedisStreamBroker:
@@ -35,3 +36,7 @@ async def enqueue_document(broker: AsyncBroker, document_id: UUID) -> None:
 
 async def enqueue_pages(broker: AsyncBroker, document_id: UUID, numbers: list[int]) -> None:
     await _enqueue(broker, TaskName.PARSE_PAGES, document_id=str(document_id), numbers=numbers)
+
+
+async def enqueue_tables(broker: AsyncBroker, document_id: UUID) -> None:
+    await _enqueue(broker, TaskName.BUILD_TABLES, document_id=str(document_id))

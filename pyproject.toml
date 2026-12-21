@@ -48,7 +48,7 @@ packages = ["docchat_core", "docchat_api", "docchat_worker"]
 plugins = ["pydantic.mypy"]
 
 [[tool.mypy.overrides]]
-module = ["pypdfium2.*"]
+module = ["pyarrow.*", "pypdfium2.*"]
 ignore_missing_imports = true
 
 [[tool.mypy.overrides]]

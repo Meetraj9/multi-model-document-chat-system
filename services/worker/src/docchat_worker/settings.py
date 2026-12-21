@@ -18,3 +18,8 @@ class WorkerSettings(CoreSettings):
     parse_timeout_seconds: float = 600
     page_image_scale: float = 2.0
     blank_page_max_ink_ratio: float = 0.00002
+
+    # Pages below these are reported as doubtful.
+    min_ocr_confidence: float = 0.8
+    min_text_coverage: float = 0.9
+    min_scan_dpi: float = 120

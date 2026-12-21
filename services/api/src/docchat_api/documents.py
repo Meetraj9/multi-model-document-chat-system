@@ -1,23 +1,27 @@
 import asyncio
 import hashlib
 import logging
+from io import BytesIO
 from pathlib import PurePath
 from typing import BinaryIO
 from uuid import UUID, uuid4
 
-from docchat_core.content import ElementContent, Region, TableGrid
+from docchat_core.content import ElementContent
 from docchat_core.documents import (
     Document,
+    DocumentIssue,
     DocumentStatus,
     Element,
     MediaType,
     Page,
     PageStatus,
+    Table,
     document_prefix,
 )
 from docchat_core.queue import enqueue_document
 from docchat_core.storage import StorageError
-from sqlalchemy import delete, func, select, update
+from docchat_core.tables import TableValue, read_table
+from sqlalchemy import delete, exists, func, select, update
 from taskiq.exceptions import SendTaskError
 
 from docchat_api.resources import Resources
@@ -122,19 +126,40 @@ async def get_page(
             .where(Element.document_id == document_id, Element.page_number == number)
             .order_by(Element.position)
         )
-        return page, [_element_content(element) for element in elements]
+        return page, [element.content for element in elements]
 
 
-def _element_content(element: Element) -> ElementContent:
-    return ElementContent(
-        kind=element.kind,
-        heading_level=element.heading_level,
-        text=element.text,
-        region=Region(
-            left=element.left, top=element.top, right=element.right, bottom=element.bottom
-        ),
-        table=TableGrid.model_validate(element.table) if element.table else None,
-    )
+async def list_tables(resources: Resources, document_id: UUID) -> list[Table]:
+    async with resources.sessions() as session:
+        tables = await session.scalars(
+            select(Table).where(Table.document_id == document_id).order_by(Table.position)
+        )
+        return list(tables)
+
+
+async def get_table(
+    resources: Resources, document_id: UUID, table_id: UUID
+) -> tuple[Table, list[TableValue]] | None:
+    async with resources.sessions() as session:
+        table = await session.scalar(
+            select(Table).where(Table.id == table_id, Table.document_id == document_id)
+        )
+    if table is None:
+        return None
+    content = BytesIO()
+    async for chunk in resources.storage.stream(table.values_key):
+        content.write(chunk)
+    return table, await asyncio.to_thread(read_table, content.getvalue())
+
+
+async def list_issues(resources: Resources, document_id: UUID) -> list[DocumentIssue]:
+    async with resources.sessions() as session:
+        issues = await session.scalars(
+            select(DocumentIssue)
+            .where(DocumentIssue.document_id == document_id)
+            .order_by(DocumentIssue.page.nulls_first(), DocumentIssue.position)
+        )
+        return list(issues)
 
 
 async def retry_document(resources: Resources, document_id: UUID) -> Document | None:
@@ -158,7 +183,12 @@ async def retry_document(resources: Resources, document_id: UUID) -> Document | 
         if reset_pages:
             document.status = DocumentStatus.PARSING
         elif document.error_code == "processing_failed":
-            document.status = DocumentStatus.UPLOADED
+            has_pages = await session.scalar(
+                select(exists().where(Page.document_id == document_id))
+            )
+            document.status = (
+                DocumentStatus.BUILDING_TABLES if has_pages else DocumentStatus.UPLOADED
+            )
             document.attempts = 0
         else:
             return None

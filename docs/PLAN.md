@@ -8,7 +8,7 @@ Phases 1 to 6 form the **baseline**: upload a document, ask a question, get a ve
 |---|---|---|---|
 | 1 | Foundation | A file can be uploaded, queued and inspected by a worker | Done |
 | 2 | Parsing | Every page is parsed, tracked and retried on its own | Done |
-| 3 | Tables and quality | Tables are queryable, problems are flagged, repeat work is skipped | |
+| 3 | Tables and quality | Tables are queryable, problems are flagged, repeat work is skipped | Done |
 | 4 | Retrieval | A question finds the right passages and tables | |
 | 5 | Cited answers | Streaming, verified answers across documents, or a refusal | |
 | 6 | Evaluation | Automated pass/fail report. **Baseline complete** | |
@@ -148,7 +148,7 @@ compose.yaml
 2. Column types are inferred from content. A column that does not parse cleanly stays text and is flagged.
 3. Tables continuing across pages are joined when columns, headers and position agree. Uncertain matches stay separate and are flagged.
 4. Storage: one Parquet file per table, and a `tables` catalog (title, columns, units, pages, regions, row count, flags).
-5. `issues`: document, page, region, kind, severity, message. Kinds include low OCR confidence, low image resolution, a table printed sideways, failed page, uncertain table join, unparsed numbers and empty region.
+5. `issues`: document, page, region, kind, severity, message. Kinds include low OCR confidence, low image resolution, a table printed sideways, a turned page, failed page, uncertain table join, unparsed numbers and empty region.
 6. Reuse at file and page level, keyed as described in `ARCHITECTURE.md` section 3, including the parser version. A new parser version processes pages again.
 7. `GET /documents/{id}/tables`, `/tables/{id}` and `/documents/{id}/issues`.
 
@@ -269,6 +269,7 @@ compose.yaml
 - **Guardrail:** a relevance check before the agent, judged with conversation context. Measured for wrongly blocked questions as well as missed ones.
 - **Charts:** a validated Vega-Lite specification that refers to a stored query result.
 - **Limits:** files, pages, active ingestions and questions per user, with clear messages about what was reached and when it resets.
+- **Turned scans:** the page is turned upright before parsing, so that its tables come out right. Until then they are flagged.
 - **Poor scans and figures:** regions with low OCR confidence, and figures, are sent to the vision model. Results are marked as model-read, and values read from charts as approximate.
 - **Generic metadata:** document title, type, dates, organisations and other named entities, stored as name and value pairs with their page.
 - **Pandas sandbox:** only if phase 6 shows questions SQL cannot answer.

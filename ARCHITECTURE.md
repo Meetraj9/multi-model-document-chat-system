@@ -39,7 +39,7 @@ MLflow receives traces from the workers, ai and mcp.
 
 **Async.** Docling's converter is a blocking, CPU-heavy call, so each worker process parses one batch at a time on its own thread. The API stays responsive because it only queues the work. `docling-serve` does offer async jobs with a Redis queue, but tracks jobs per conversion request. We need checkpoints per page, so we call the library directly with `page_range`.
 
-**OCR.** Docling with RapidOCR on pages that lack usable text. Regions with low OCR confidence go to a vision model, keeping Docling's coordinates. If scanned volume grows, PaddleOCR-VL on a GPU worker is the next step.
+**OCR.** Docling with RapidOCR on pages that lack usable text. Text direction is judged for the whole page, not line by line: the line-by-line default read `-7` upside down, while the page-level check also reads scans turned by 90, 180 or 270 degrees. From phase 7, regions with low OCR confidence go to a vision model, keeping Docling's coordinates. If scanned volume grows, PaddleOCR-VL on a GPU worker is the next step.
 
 **Speed and load.** Measured on Apple's 80-page 2022 10-K:
 
@@ -69,11 +69,11 @@ MLflow receives traces from the workers, ai and mcp.
 
 - 25 of the 28 full pages kept at least 95% of the labelled words.
 - Docling's second table model (TableFormer V2) was worse on the digital set (0.77 and 0.71), so the default is kept.
-- **Known weak spots:** very low-resolution images, where rows merge, and tables printed sideways on an upright page, where rows and columns are mixed up. Landscape pages stored with a rotation read correctly. Both weak spots need to be flagged, not trusted.
+- **Known weak spots:** very low-resolution images, where rows merge, and tables printed sideways on an upright page, where rows and columns are mixed up. Landscape pages stored with a rotation read correctly. On a scan that is itself turned, the text is read correctly but its order and tables are not. All of these are flagged (section 4).
 
 ## 2. Checkpoints, retries and lost data
 
-Stages: `validate -> parse -> stitch tables -> chunk -> embed -> index`. Parsing is tracked per page, embedding per batch.
+Stages: `validate -> parse -> build tables -> chunk -> embed -> index`. Parsing is tracked per page, embedding per batch. Building tables covers the whole document in one step, because it needs neighbouring pages and takes little time, so it is simply run again after a failure.
 
 - Each unit has a Postgres row with status, attempts, error, duration and tokens. Output is saved before the row is marked done.
 - A worker claims a page by changing its status in one statement, so a job delivered twice does the work once. Saving a page replaces its content in one transaction.
@@ -83,7 +83,7 @@ Stages: `validate -> parse -> stitch tables -> chunk -> embed -> index`. Parsing
 - Deleting a document removes its rows first and its files second. The sweep removes files left behind if the second step fails.
 - A shared Redis limiter enforces each provider's request and token limits across all workers.
 
-**Split tables.** After parsing, a table at the foot of one page is compared with one at the top of the next, using columns, headers and position. A confident match is joined and keeps both page regions. An uncertain match stays separate and is flagged.
+**Split tables.** After parsing, the last table of a page is compared with the first of the next, using columns, headers, position and any text between them. A confident match is joined and keeps every page region. An uncertain match stays separate and is flagged. Tables on turned pages are never joined.
 
 **Validation before parsing.** File signature, size, page count, encryption, whether the PDF opens, and blank-page detection.
 
@@ -95,11 +95,13 @@ Stages: `validate -> parse -> stitch tables -> chunk -> embed -> index`. Parsing
 | Page | SHA-256 of the rendered pixels and text, plus parser version | parsing, OCR, vision calls |
 | Chunk | SHA-256 of the embedded text, plus embedding model | embedding |
 
-The page key uses rendered content because signing or re-saving a PDF can change file bytes without changing what a page shows. A changed page can also affect a table that continues onto its neighbours, so stitching reruns for those.
+The page key uses rendered content because signing or re-saving a PDF can change file bytes without changing what a page shows. A changed page can also affect a table that continues onto its neighbours, so tables are always built again from the parsed pages, without parsing them again.
 
 Matching is exact on purpose. Near-duplicate matching could treat two pages that differ by one number as the same. A new scan of the same paper is therefore processed again.
 
-Parsed output is shared internally, but each user gets their own document record and Qdrant points, copied from stored vectors without recomputing. This keeps filtering and deletion simple. The UI must not reveal that another user already uploaded a file.
+Reused pages are **copied**, not shared: each document owns its rows, page images and table files, and later its Qdrant points. The cost is storage for repeated uploads. In return, filtering and deletion stay simple, and deleting one user's document cannot affect another's.
+
+Measured on a 16-page document: 31.6 s for the first upload, 0.4 s for the same file from another user, and 2.8 s for a copy with one page changed. That difference in time could tell a user that someone else has uploaded the same file. The API does not report reuse, but it does not hide the timing.
 
 ## 4. Chunking and storage: hybrid
 
@@ -107,11 +109,35 @@ Parsed output is shared internally, but each user gets their own document record
 
 **Tables** are stored once and used three ways:
 
-1. **Parquet in file storage:** the exact cells, with parsed numbers, units, scale and cell positions.
-2. **One shared Postgres catalog:** a row per table with owner, document, pages, columns, units and quality flags.
+1. **Parquet in file storage:** one file per table and one row per cell, holding the original text, the parsed number, unit, section, page and position. One row per cell gives every table the same schema and lets each value be cited on its own; queries turn it into columns.
+2. **One shared Postgres catalog:** a row per table with document, title, pages, columns, units, scale and quality flags.
 3. **A searchable card in Qdrant:** title, headers, row labels and units, with the `table_id`.
 
 The agent finds the card, then queries the Parquet file by `table_id`. Markdown is generated only when the model needs to read a table.
+
+**Numbers are read, not guessed.** `(1,234)` becomes a negative, and `$` and `%` become units. Whether a comma or a point marks decimals is decided from evidence in the table, then in the document. Without evidence, `1,234` keeps its text, gets no value and is flagged. A scale such as "in millions" is recorded beside the table and never multiplied into the values.
+
+**Problems are recorded, not hidden.** Each issue names the page, region, kind and severity:
+
+| Severity | Kinds |
+|---|---|
+| Error: content is missing | failed page, no content, text missing, unread text, empty table |
+| Warning: content may be wrong | low OCR confidence, low resolution, turned page, sideways table, merged cells, missing label, values in header, mixed column, ambiguous numbers, uncertain join |
+| Info: not covered yet | figure not read |
+
+**Table accuracy.** 28 tables with published labels (PubTabNet and OmniDocBench samples), set again as clean PDF pages and compared cell by cell after our own processing. Clean pages are easier than the originals, whose results are in section 1.
+
+| Input | Cells correct | Cells with digits | Tables with an error | Of those, flagged |
+|---|---|---|---|---|
+| Digital PDF | 99.7% | 877 of 877 | 1 of 28 | 0 |
+| 200 dpi scan of the same PDF | 93.4% | 811 of 877 | 5 of 28 | 4 |
+
+- The same tables were used to improve the checks, so expect lower figures on unseen documents. Phase 6 measures those on a held-out split.
+- The unflagged table is the same one in both rows: a blank form with labels and no values. It is kept as text, not as a table.
+- Most scan errors come from one table where neighbouring columns were read as one.
+- 27 tables from two filings (PDF and HTML), a paper, a manual and scans were also compared by eye. 22 matched and all 5 with an error were flagged.
+- **Known limits:** a wrong character inside a word (`AK003232` read as `AKoo3232`) cannot be detected. A dash that OCR misses looks like an empty cell. Scale words are recognised in English only.
+- A flag does not always mean an error: some correct tables are flagged because a cell really holds several values.
 
 **Figures** are stored as a cropped image with caption, description and extracted chart data where available. Values read from a chart are marked approximate.
 

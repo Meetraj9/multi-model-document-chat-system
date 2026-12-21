@@ -1,6 +1,7 @@
 import logging
 from collections.abc import AsyncIterator
 from typing import Annotated, Any
+from uuid import UUID
 
 from docchat_core.documents import MediaType, PageStatus
 from docchat_core.events import event_name
@@ -17,8 +18,11 @@ from docchat_api.schemas import (
     DocumentPage,
     DocumentResponse,
     ErrorResponse,
+    IssueResponse,
     PageContentResponse,
     PageResponse,
+    TableContentResponse,
+    TableResponse,
 )
 
 logger = logging.getLogger(__name__)
@@ -148,6 +152,29 @@ async def get_page_image(
     if found is None or found[0].status is not PageStatus.PARSED:
         raise page_not_found()
     return StreamingResponse(resources.storage.stream(found[0].image_key), media_type="image/webp")
+
+
+@router.get("/{document_id}/tables", responses=NOT_FOUND)
+async def list_tables(document: OwnedDocument, resources: ResourcesDep) -> list[TableResponse]:
+    tables = await documents.list_tables(resources, document.id)
+    return [TableResponse.model_validate(table) for table in tables]
+
+
+@router.get("/{document_id}/tables/{table_id}", responses=NOT_FOUND)
+async def get_table(
+    table_id: UUID, document: OwnedDocument, resources: ResourcesDep
+) -> TableContentResponse:
+    found = await documents.get_table(resources, document.id, table_id)
+    if found is None:
+        raise api_error(status.HTTP_404_NOT_FOUND, "table_not_found", "The table was not found.")
+    table, values = found
+    return TableContentResponse(table=TableResponse.model_validate(table), values=values)
+
+
+@router.get("/{document_id}/issues", responses=NOT_FOUND)
+async def list_issues(document: OwnedDocument, resources: ResourcesDep) -> list[IssueResponse]:
+    issues = await documents.list_issues(resources, document.id)
+    return [IssueResponse.model_validate(issue) for issue in issues]
 
 
 @router.get("/{document_id}/events", response_class=EventSourceResponse, responses=NOT_FOUND)

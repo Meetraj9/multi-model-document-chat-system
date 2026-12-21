@@ -3,6 +3,7 @@ from collections.abc import AsyncIterator, Iterator
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime, timedelta
+from hashlib import sha256
 from io import BytesIO
 from pathlib import Path, PurePosixPath
 from typing import cast
@@ -10,13 +11,12 @@ from uuid import UUID, uuid4
 
 import pypdfium2 as pdfium
 import pytest
-from docchat_core.content import ElementContent, Region
+from docchat_core.content import ElementContent, ElementKind, Region
 from docchat_core.database import SessionFactory
 from docchat_core.documents import (
     Document,
     DocumentStatus,
     Element,
-    ElementKind,
     MediaType,
     Page,
     PageMethod,
@@ -27,9 +27,11 @@ from docchat_core.events import DocumentEvent, IngestionEvents
 from docchat_core.queue import TaskName
 from docchat_core.settings import CoreSettings
 from docchat_core.storage import FileStorage, Folder, StorageError
-from docchat_worker.ingestion import Ingestion
-from docchat_worker.parsing import PageParser, ParsedPage
+from docchat_worker.ingestion import Deleted, Ingestion
+from docchat_worker.parsing import PageParser, PagePreview, ParsedPage
+from docchat_worker.reuse import PageReuse
 from docchat_worker.settings import WorkerSettings
+from PIL import Image
 from redis.asyncio import Redis
 from sqlalchemy import delete, select, update
 from taskiq import InMemoryBroker
@@ -59,11 +61,35 @@ class StubParser:
     unreadable: set[int] = field(default_factory=set)
     extra_pages: int = 0
     parsed: list[int] = field(default_factory=list)
+    version: str = "1"
+    # What each page shows. By default every page of every test is different.
+    contents: dict[int, str] = field(default_factory=dict)
+    run: str = field(default_factory=lambda: uuid4().hex)
 
-    def parse(self, path: Path, media_type: MediaType, numbers: list[int]) -> list[ParsedPage]:
+    def preview(
+        self, path: Path, media_type: MediaType, numbers: list[int]
+    ) -> dict[int, PagePreview]:
+        if media_type is MediaType.HTML:
+            return {}
+        return {
+            number: PagePreview(Image.new("RGB", (1, 1)), "text", self.key(number), None)
+            for number in numbers
+        }
+
+    def key(self, number: int) -> str:
+        shown = self.contents.get(number, f"{self.run}/{number}")
+        return sha256(f"{self.version}/{shown}".encode()).hexdigest()
+
+    def parse(
+        self, path: Path, media_type: MediaType, previews: dict[int, PagePreview]
+    ) -> list[ParsedPage]:
+        numbers = list(previews) or list(range(1, 2 + self.extra_pages))
         self.parsed += numbers
-        produced = [*numbers, *range(numbers[-1] + 1, numbers[-1] + 1 + self.extra_pages)]
-        return [parsed_page(number) for number in produced if number not in self.unreadable]
+        return [
+            replace(parsed_page(number), content_key=self.key(number) if previews else None)
+            for number in numbers
+            if number not in self.unreadable
+        ]
 
 
 def parsed_page(number: int) -> ParsedPage:
@@ -123,6 +149,7 @@ async def ingestion(
         broker=broker,
         parser=cast(PageParser, parser),
         executor=executor,
+        reuse=PageReuse(sessions, storage),
     )
     async with sessions.begin() as session:
         ids = list(await session.scalars(delete(Document).returning(Document.id)))
@@ -131,15 +158,20 @@ async def ingestion(
 
 
 async def add_document(
-    ingestion: Ingestion, *, pages: int = 1, media_type: MediaType = MediaType.PDF
+    ingestion: Ingestion,
+    *,
+    pages: int = 1,
+    media_type: MediaType = MediaType.PDF,
+    owner: str = "owner",
+    sha256: str | None = None,
 ) -> UUID:
     document = Document(
         id=uuid4(),
-        owner_id="owner",
+        owner_id=owner,
         filename="a",
         media_type=media_type,
         size_bytes=1,
-        sha256="0" * 64,
+        sha256=sha256 or uuid4().hex * 2,
     )
     body = BytesIO(b"<!doctype html><p>text</p>")
     if media_type is MediaType.PDF:
@@ -152,6 +184,15 @@ async def add_document(
     async with ingestion.sessions.begin() as session:
         session.add(document)
     return document.id
+
+
+async def process(ingestion: Ingestion, document_id: UUID) -> None:
+    broker = cast(RecordingBroker, ingestion.broker)
+    broker.jobs.clear()
+    await ingestion.process_document(document_id)
+    for batch in broker.take_page_batches():
+        await ingestion.parse_pages(document_id, batch)
+    await ingestion.build_tables(document_id)
 
 
 async def load(ingestion: Ingestion, document_id: UUID) -> tuple[Document, list[Page]]:
@@ -180,9 +221,11 @@ async def test_a_document_is_parsed_in_batches_and_completed_once(
 
     # Every batch is delivered twice and all of them finish together.
     await asyncio.gather(*(ingestion.parse_pages(document_id, batch) for batch in batches * 2))
+    assert [job.task_name for job in broker.jobs] == [TaskName.BUILD_TABLES]
+    await asyncio.gather(*(ingestion.build_tables(document_id) for _ in range(2)))
 
     document, pages = await load(ingestion, document_id)
-    assert (document.status, document.attempts) == (DocumentStatus.COMPLETED, 1)
+    assert document.status is DocumentStatus.COMPLETED
     assert [(page.status, page.attempts) for page in pages] == [(PageStatus.PARSED, 1)] * 5
     assert sorted(parser.parsed) == [1, 2, 3, 4, 5]
     async with ingestion.sessions() as session:
@@ -217,6 +260,7 @@ async def test_only_unfinished_pages_are_parsed_again_after_a_crash(
     assert batches == [[4], [3]]
     for batch in batches:
         await ingestion.parse_pages(document_id, batch)
+    await ingestion.build_tables(document_id)
 
     document, pages = await load(ingestion, document_id)
     assert document.status is DocumentStatus.COMPLETED
@@ -234,6 +278,7 @@ async def test_a_page_that_keeps_killing_the_worker_is_given_up(
         assert await ingestion._claim_pages(document_id, [2]) is not None
         await make_stale(ingestion)
         await ingestion.release_stale_work()
+    await ingestion.build_tables(document_id)
 
     document, pages = await load(ingestion, document_id)
     assert document.status is DocumentStatus.COMPLETED_WITH_ISSUES
@@ -247,6 +292,7 @@ async def test_a_bad_page_is_named_and_the_rest_are_kept(
     document_id = await add_document(ingestion, pages=2)
     await ingestion.process_document(document_id)
     await ingestion.parse_pages(document_id, [1, 2])
+    await ingestion.build_tables(document_id)
 
     document, pages = await load(ingestion, document_id)
     assert document.status is DocumentStatus.COMPLETED_WITH_ISSUES
@@ -260,6 +306,7 @@ async def test_a_document_without_readable_pages_fails(
     document_id = await add_document(ingestion)
     await ingestion.process_document(document_id)
     await ingestion.parse_pages(document_id, [1])
+    await ingestion.build_tables(document_id)
     document, _ = await load(ingestion, document_id)
     assert (document.status, document.error_code) == (DocumentStatus.FAILED, "no_readable_pages")
 
@@ -271,6 +318,7 @@ async def test_html_becomes_as_many_pages_as_it_renders_to(
     document_id = await add_document(ingestion, media_type=MediaType.HTML)
     await ingestion.process_document(document_id)
     await ingestion.parse_pages(document_id, [1])
+    await ingestion.build_tables(document_id)
     document, pages = await load(ingestion, document_id)
     assert (document.status, document.page_count) == (DocumentStatus.COMPLETED, 3)
     assert [page.number for page in pages] == [1, 2, 3]
@@ -286,7 +334,8 @@ async def test_deleting_a_document_while_it_is_parsed_leaves_nothing_behind(
     async with ingestion.sessions.begin() as session:
         await session.execute(delete(Document).where(Document.id == document_id))
 
-    assert not await ingestion._save_pages(document_id, [1], [parsed_page(1)], 1)
+    saved = await ingestion._save_pages(document_id, [1], [parsed_page(1)], set(), 1)
+    assert isinstance(saved, Deleted)
     await ingestion.parse_pages(document_id, [1])
     async with ingestion.sessions() as session:
         assert await session.scalar(select(Page).where(Page.document_id == document_id)) is None
@@ -347,3 +396,88 @@ async def test_only_old_files_without_a_document_are_deleted(ingestion: Ingestio
     cleaner = replace(ingestion, storage=cast(FileStorage, storage))
     assert await cleaner.delete_orphaned_files() == 1
     assert storage.deleted == [document_prefix(orphan)]
+
+
+async def test_a_lost_table_job_is_queued_again(
+    ingestion: Ingestion, broker: RecordingBroker
+) -> None:
+    document_id = await add_document(ingestion)
+    await ingestion.process_document(document_id)
+    await ingestion.parse_pages(document_id, [1])
+    broker.jobs.clear()
+    await make_stale(ingestion)
+    await ingestion.release_stale_work()
+    await ingestion.process_document(document_id)
+    assert [job.task_name for job in broker.jobs] == [
+        TaskName.PROCESS_DOCUMENT,
+        TaskName.BUILD_TABLES,
+    ]
+
+
+@pytest.mark.parametrize("media_type", [MediaType.PDF, MediaType.HTML])
+async def test_the_same_file_from_another_user_is_not_parsed_again(
+    ingestion: Ingestion, parser: StubParser, media_type: MediaType
+) -> None:
+    parser.extra_pages = 2
+    first = await add_document(
+        ingestion, pages=3, media_type=media_type, owner="a", sha256="1" * 64
+    )
+    await process(ingestion, first)
+    parser.parsed.clear()
+    second = await add_document(
+        ingestion, pages=3, media_type=media_type, owner="b", sha256="1" * 64
+    )
+    await process(ingestion, second)
+
+    document, pages = await load(ingestion, second)
+    assert document.status is DocumentStatus.COMPLETED
+    assert [(page.number, page.reused) for page in pages] == [(1, True), (2, True), (3, True)]
+    assert parser.parsed == []
+
+    # Nothing is shared, so removing one copy cannot damage the other.
+    async with ingestion.sessions.begin() as session:
+        await session.execute(delete(Document).where(Document.id == first))
+    await ingestion.storage.delete_folder(document_prefix(first))
+    _, pages = await load(ingestion, second)
+    for page in pages:
+        assert b"".join([part async for part in ingestion.storage.stream(page.image_key)])
+    async with ingestion.sessions() as session:
+        elements = await session.scalars(select(Element).where(Element.document_id == second))
+        assert len(list(elements)) == 3
+
+
+async def test_only_a_changed_page_is_parsed_again(
+    ingestion: Ingestion, parser: StubParser
+) -> None:
+    parser.contents = {1: "a", 2: "b", 3: "c", 4: "a"}
+    await process(ingestion, await add_document(ingestion, pages=4))
+    parser.parsed.clear()
+    parser.contents[2] = "b, signed"
+    changed = await add_document(ingestion, pages=4)
+    await process(ingestion, changed)
+    assert parser.parsed == [2]
+    _, pages = await load(ingestion, changed)
+    assert [page.reused for page in pages] == [True, False, True, True]
+
+
+async def test_a_new_parser_version_parses_everything_again(
+    ingestion: Ingestion, parser: StubParser
+) -> None:
+    await process(ingestion, await add_document(ingestion, sha256="2" * 64))
+    parser.version = "2"
+    parser.parsed.clear()
+    await process(ingestion, await add_document(ingestion, sha256="2" * 64))
+    assert parser.parsed == [1]
+
+
+async def test_pages_whose_image_is_gone_are_parsed_instead_of_reused(
+    ingestion: Ingestion, parser: StubParser
+) -> None:
+    first = await add_document(ingestion, sha256="3" * 64)
+    await process(ingestion, first)
+    await ingestion.storage.delete_folder(document_prefix(first))
+    parser.parsed.clear()
+    second = await add_document(ingestion, sha256="3" * 64)
+    await process(ingestion, second)
+    assert parser.parsed == [1]
+    assert (await load(ingestion, second))[0].status is DocumentStatus.COMPLETED

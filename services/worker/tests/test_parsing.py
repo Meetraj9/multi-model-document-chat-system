@@ -3,7 +3,8 @@ from pathlib import Path
 
 import pypdfium2 as pdfium
 import pytest
-from docchat_core.documents import ElementKind, MediaType, PageMethod
+from docchat_core.content import ElementKind
+from docchat_core.documents import MediaType, PageMethod
 from docchat_worker import parsing
 from docchat_worker.parsing import PageParser, ParsedPage
 from docchat_worker.settings import WorkerSettings
@@ -94,6 +95,10 @@ def parser(monkeypatch: pytest.MonkeyPatch) -> tuple[PageParser, list[list[int]]
     return parser, calls
 
 
+def parse(parser: PageParser, path: Path, media_type: MediaType, *numbers: int) -> list[ParsedPage]:
+    return parser.parse(path, media_type, parser.preview(path, media_type, list(numbers)))
+
+
 def test_one_bad_page_does_not_lose_the_rest_of_its_batch(
     parser: tuple[PageParser, list[list[int]]], tmp_path: Path
 ) -> None:
@@ -102,7 +107,7 @@ def test_one_bad_page_does_not_lose_the_rest_of_its_batch(
     page = Image.new("L", (100, 100), "white")
     ImageDraw.Draw(page).rectangle((10, 10, 50, 50), fill="black")
     page.save(path, save_all=True, append_images=[page, page])
-    pages = subject.parse(path, MediaType.TIFF, [1, 2, 3])
+    pages = parse(subject, path, MediaType.TIFF, 1, 2, 3)
     assert [page.number for page in pages] == [1, 3]
     assert calls == [[1, 2, 3], [1], [2], [3]]
 
@@ -114,8 +119,8 @@ def test_blank_pages_skip_the_parser(
     subject, calls = parser
     path = tmp_path / "a.png"
     Image.new("RGB", (100, 100), shade).save(path)
-    (page,) = subject.parse(path, MediaType.PNG, [1])
-    assert (page.method, page.is_unexpectedly_empty, calls) == (PageMethod.BLANK, False, [])
+    (page,) = parse(subject, path, MediaType.PNG, 1)
+    assert (page.method, calls) == (PageMethod.BLANK, [])
 
 
 def test_a_page_with_only_a_small_mark_is_not_blank(
@@ -131,7 +136,7 @@ def test_a_page_with_only_a_small_mark_is_not_blank(
     page.gen_content()
     path = tmp_path / "a.pdf"
     pdf.save(path)
-    subject.parse(path, MediaType.PDF, [1])
+    parse(subject, path, MediaType.PDF, 1)
     assert calls == [[1]]
 
 
@@ -149,4 +154,41 @@ def test_a_page_that_cannot_be_opened_is_left_out(
 trailer<</Root 1 0 R/Size 5>>
 %%EOF"""
     )
-    assert [page.number for page in subject.parse(path, MediaType.PDF, [1, 2])] == [1]
+    assert [page.number for page in parse(subject, path, MediaType.PDF, 1, 2)] == [1]
+
+
+def text_pdf(path: Path, content: bytes) -> Path:
+    stream = b"BT /F1 12 Tf 10 100 Td (" + content + b") Tj ET"
+    path.write_bytes(
+        b"""%%PDF-1.4
+1 0 obj<</Type/Catalog/Pages 2 0 R>>endobj
+2 0 obj<</Type/Pages/Kids[3 0 R]/Count 1>>endobj
+3 0 obj<</Type/Page/Parent 2 0 R/MediaBox[0 0 200 200]/Contents 4 0 R
+/Resources<</Font<</F1 5 0 R>>>>>>endobj
+4 0 obj<</Length %d>>stream
+%s
+endstream endobj
+5 0 obj<</Type/Font/Subtype/Type1/BaseFont/Helvetica>>endobj
+trailer<</Root 1 0 R/Size 6>>
+%%%%EOF"""
+        % (len(stream), stream)
+    )
+    return path
+
+
+def test_equal_pages_share_a_key_and_a_changed_digit_does_not(
+    parser: tuple[PageParser, list[list[int]]], tmp_path: Path
+) -> None:
+    def key(name: str, content: bytes) -> str:
+        path = text_pdf(tmp_path / name, content)
+        return parser[0].preview(path, MediaType.PDF, [1])[1].content_key
+
+    assert key("a", b"Total 1,234") == key("b", b"Total 1,234")
+    assert key("a", b"Total 1,234") != key("c", b"Total 1,235")
+
+
+def test_words_that_no_element_kept_lower_the_coverage(document: DoclingDocument) -> None:
+    document.add_text(DocItemLabel.TEXT, "one two three", prov=place(1))
+    elements = parsing._elements_by_page(document)[1]
+    assert parsing._text_coverage("One two, three four", elements) == 0.75
+    assert parsing._text_coverage(" ", elements) is None

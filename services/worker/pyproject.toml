@@ -9,6 +9,8 @@ dependencies = [
     "torchvision",
     "pillow",
     "pypdfium2>=5.15",
+    "opencv-python-headless>=5.1.0.95",
+    "numpy>=2.5.5",
 ]
 
 [build-system]
