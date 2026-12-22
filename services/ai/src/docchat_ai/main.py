@@ -10,6 +10,7 @@ from docchat_core.database import create_engine, create_session_factory
 from docchat_core.embedding import EmbeddingClient
 from docchat_core.events import AnswerEvents
 from docchat_core.index import ChunkIndex
+from docchat_core.model_limits import SharedRateLimiter
 from docchat_core.storage import FileStorage
 from docchat_core.tracing import configure_tracing
 from fastapi import FastAPI, HTTPException, Request, status
@@ -20,7 +21,6 @@ from redis.asyncio import Redis
 from docchat_ai.agent import build_conversation
 from docchat_ai.checkpoints import delete_orphans, open_checkpointer
 from docchat_ai.library import Library
-from docchat_ai.limits import SharedRateLimiter
 from docchat_ai.runs import Runs
 from docchat_ai.settings import AiSettings
 
@@ -77,7 +77,12 @@ def create_app(settings: AiSettings | None = None) -> FastAPI:
                 library=Library(sessions, storage, index),
                 events=AnswerEvents(redis),
                 limiter=limiter,
-                conversation=build_conversation(model, settings, checkpointer),
+                conversation=build_conversation(
+                    model,
+                    model.model_copy(update={"reasoning_effort": settings.guard_reasoning_effort}),
+                    settings,
+                    checkpointer,
+                ),
                 checkpointer=checkpointer,
             )
             app.state.runs = runs

@@ -20,6 +20,8 @@ class MessageStatus(StrEnum):
     # Some of the question is answered, and the rest is not in the documents.
     PARTLY_ANSWERED = "partly_answered"
     REFUSED = "refused"
+    # Not about the user's documents, so it was not looked up.
+    DECLINED = "declined"
     FAILED = "failed"
     CANCELLED = "cancelled"
 
@@ -55,6 +57,13 @@ class Citation(BaseModel):
 class Claim(BaseModel):
     text: str
     citations: list[Citation]
+
+
+class Chart(BaseModel):
+    """A Vega-Lite specification whose data is a query result that a claim cites."""
+
+    title: str
+    spec: dict[str, Any]
 
 
 class Usage(BaseModel):
@@ -104,6 +113,7 @@ class Message(Base):
     # What the documents do not say, in the words of the answer.
     missing: Mapped[str | None] = mapped_column(Text)
     removed_claims: Mapped[int] = mapped_column(default=0)
+    chart: Mapped[dict[str, Any] | None] = mapped_column(JSONB)
     error_code: Mapped[str | None] = mapped_column(String(64))
     error_message: Mapped[str | None] = mapped_column(Text)
     model: Mapped[str | None] = mapped_column(String(255))

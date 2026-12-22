@@ -51,15 +51,21 @@ class Toolset:
         ]
 
     async def list_documents(self) -> str:
-        """List the user's documents: id, file name, number of pages and first words."""
+        """List the user's documents: id, file name, number of pages, details such as title and
+        dates with the page that prints them, and first words."""
         await self._report(AnswerStage.SEARCHING)
         lines = []
         for document in await self.library.list_documents(user_id=self.user_id):
             if document.status in READY:
                 source_id = self.evidence.add_document(document)
+                details = "; ".join(
+                    f"{detail.name}: {detail.value} (page {detail.page})"
+                    for detail in document.details
+                )
                 lines.append(
                     f"[{source_id}] {document.filename}, {document.page_count} pages. "
-                    f"Begins: {document.opening}"
+                    + (f"Details: {details}. " if details else "")
+                    + f"Begins: {document.opening}"
                 )
             elif document.status is DocumentStatus.FAILED:
                 lines.append(f"{document.filename} cannot be used: it could not be read.")

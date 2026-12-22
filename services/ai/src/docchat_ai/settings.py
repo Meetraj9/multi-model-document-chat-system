@@ -34,6 +34,16 @@ class AiSettings(CoreSettings):
     history_kept_messages: int = 6
     checkpoint_connections: int = 10
 
+    # The relevance check sees the documents' first words and the passages that the question finds.
+    guard_reasoning_effort: Literal["none", "low", "medium", "high"] = "low"
+    guard_max_documents: int = 100
+    guard_opening_characters: int = 150
+    guard_passages: int = 5
+    guard_passage_characters: int = 300
+
+    chart_schema_url: str = "https://vega.github.io/schema/vega-lite/v6.json"
+    chart_max_points: int = 500
+
     search_result_limit: int = 8
     sample_rows: int = 8
 

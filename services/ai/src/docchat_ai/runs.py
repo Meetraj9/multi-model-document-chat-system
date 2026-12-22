@@ -18,7 +18,15 @@ from docchat_core.conversations import (
     Usage,
 )
 from docchat_core.database import SessionFactory
-from docchat_core.events import AnswerEvents, ClaimEvent, DoneEvent, ErrorEvent, RefusalEvent
+from docchat_core.events import (
+    AnswerEvents,
+    ChartEvent,
+    ClaimEvent,
+    DoneEvent,
+    ErrorEvent,
+    RefusalEvent,
+)
+from docchat_core.model_limits import SharedRateLimiter, TokenCounter
 from docchat_core.tracing import trace
 from langchain.agents.structured_output import StructuredOutputError
 from langchain_core.messages import HumanMessage
@@ -26,16 +34,17 @@ from langchain_core.runnables import RunnableConfig
 from langgraph.checkpoint.base import BaseCheckpointSaver
 from langgraph.graph.state import CompiledStateGraph
 from sqlalchemy import func, select, update
+from sqlalchemy.dialects.postgresql import insert
 
 from docchat_ai.agent import ConversationState, NoAnswerError, VerifiedAnswer
 from docchat_ai.library import Library
-from docchat_ai.limits import SharedRateLimiter, TokenCounter
 from docchat_ai.settings import AiSettings
 from docchat_ai.toolset import SourceUnavailableError, Toolset
 
 logger = logging.getLogger(__name__)
 
 NOTHING_FOUND = "The documents do not contain enough information to answer this question."
+NOT_ABOUT_DOCUMENTS = "This question is not about your documents. Ask about what they contain."
 
 _INVALID = ErrorEvent(
     code="invalid_answer", message="The answer could not be completed. Try asking again."
@@ -179,6 +188,7 @@ class Runs:
                     "claims": [claim.text for claim in verified.claims],
                     "missing": verified.missing,
                     "removed_claims": verified.removed_claims,
+                    "chart": verified.chart.title if verified.chart else None,
                     "pages_seen": toolset.evidence.pages_seen(),
                 }
             )
@@ -228,15 +238,19 @@ class Runs:
     ) -> None:
         claims = verified.claims if verified else []
         missing = verified.missing if verified else None
-        if verified and not claims:
+        if verified and verified.declined:
+            missing = missing or NOT_ABOUT_DOCUMENTS
+        elif verified and (not claims or verified.coverage == "none"):
             missing = missing or NOTHING_FOUND
         status = _status(verified, missing)
         async with self.sessions.begin() as session:
-            session.add(
-                TokenUsage(
-                    message_id=message_id,
-                    owner_id=owner_id,
-                    tokens=usage.input_tokens + usage.output_tokens,
+            tokens = usage.input_tokens + usage.output_tokens
+            # The API counts the question when it is asked; its tokens are known only now.
+            await session.execute(
+                insert(TokenUsage)
+                .values(message_id=message_id, owner_id=owner_id, tokens=tokens)
+                .on_conflict_do_update(
+                    index_elements=[TokenUsage.message_id], set_={"tokens": tokens}
                 )
             )
             message = await session.get(Message, message_id, with_for_update=True)
@@ -252,6 +266,8 @@ class Runs:
             message.claims = [claim.text for claim in claims]
             message.missing = missing
             message.removed_claims = verified.removed_claims if verified else 0
+            chart = verified.chart if verified else None
+            message.chart = chart.model_dump(mode="json") if chart else None
             if failure:
                 message.error_code, message.error_message = failure.code, failure.message
             session.add_all(
@@ -269,6 +285,8 @@ class Runs:
             await self.events.publish(
                 message_id, ClaimEvent(position=number, text=claim.text, citations=claim.citations)
             )
+        if chart:
+            await self.events.publish(message_id, ChartEvent(chart=chart))
         if missing:
             await self.events.publish(message_id, RefusalEvent(reason=missing))
         await self.events.publish(
@@ -302,6 +320,9 @@ class Runs:
 def _status(verified: VerifiedAnswer | None, missing: str | None) -> MessageStatus:
     if verified is None:
         return MessageStatus.FAILED
-    if not verified.claims:
+    if verified.declined:
+        return MessageStatus.DECLINED
+    # Related facts around an answer that is missing do not make it a partial answer.
+    if not verified.claims or verified.coverage == "none":
         return MessageStatus.REFUSED
     return MessageStatus.PARTLY_ANSWERED if missing else MessageStatus.ANSWERED

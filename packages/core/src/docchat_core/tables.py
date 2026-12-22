@@ -18,6 +18,8 @@ class TableFlag(StrEnum):
     HEADER_INFERRED = "header_inferred"
     NO_HEADER = "no_header"
     JOINED = "joined"
+    # Read from the page image by a vision model, because the parser's reading was doubtful.
+    READ_BY_MODEL = "read_by_model"
 
 
 class TableColumn(BaseModel):

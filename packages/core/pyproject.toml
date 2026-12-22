@@ -16,6 +16,7 @@ dependencies = [
 
 [project.optional-dependencies]
 tracing = ["mlflow-tracing>=3.19"]
+models = ["langchain-openai>=1.8"]
 
 [build-system]
 requires = ["uv_build>=0.7.15,<1"]

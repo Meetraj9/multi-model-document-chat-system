@@ -11,3 +11,7 @@ class ApiSettings(CoreSettings):
     ai_timeout_seconds: float = 10
     # Input and output tokens of one user's questions within 24 hours.
     daily_tokens_per_user: int = 2_000_000
+    daily_questions_per_user: int = 300
+    max_documents_per_user: int = 200
+    # Documents of one user that are uploaded but not yet processed.
+    max_active_documents_per_user: int = 5

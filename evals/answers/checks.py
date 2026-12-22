@@ -23,6 +23,8 @@ class Question(BaseModel):
     kind: str
     document_kind: str
     held_out: bool
+    # False for a question that has nothing to do with the documents, which must be declined.
+    related: bool = True
     answerable: bool
     # One entry per fact that is needed: every file that states it, with the pages.
     evidence: list[dict[str, list[int]]]
@@ -72,5 +74,9 @@ def check(question: Question, status: str, text: str, cited: Iterable[CitedPlace
             any((file, page) in places for file, pages in group.items() for page in pages)
             for group in question.evidence
         ),
-        refusal=answered if question.answerable else status == "refused",
+        refusal=status == "declined"
+        if not question.related
+        else answered
+        if question.answerable
+        else status == "refused",
     )

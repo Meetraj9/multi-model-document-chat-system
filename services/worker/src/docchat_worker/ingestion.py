@@ -13,9 +13,11 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from uuid import UUID
 
-from docchat_core.database import SessionFactory
+from docchat_core.content import ElementKind
+from docchat_core.database import SessionFactory, lock_owner
 from docchat_core.documents import (
     Document,
+    DocumentDetail,
     DocumentIssue,
     DocumentStatus,
     Element,
@@ -38,6 +40,7 @@ from sqlalchemy import case, delete, exists, func, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 from taskiq import AsyncBroker
 
+from docchat_worker.details import Detail, DetailsReader, PageText
 from docchat_worker.indexing import DocumentIndexer
 from docchat_worker.inspection import DocumentRejectedError, count_pages
 from docchat_worker.parsing import PageParser, ParsedPage
@@ -45,6 +48,7 @@ from docchat_worker.quality import check_pages
 from docchat_worker.reuse import PageReuse
 from docchat_worker.settings import WorkerSettings
 from docchat_worker.tables.build import BuiltTable, PageElements, build_tables
+from docchat_worker.vision import VisionReader
 
 logger = logging.getLogger(__name__)
 
@@ -67,6 +71,8 @@ class Ingestion:
     reuse: PageReuse
     indexer: DocumentIndexer
     index: ChunkIndex
+    vision: VisionReader | None = None
+    details: DetailsReader | None = None
 
     async def process_document(self, document_id: UUID) -> None:
         document = await self._claim_document(document_id)
@@ -98,6 +104,8 @@ class Ingestion:
                 new = {number: page for number, page in previews.items() if number not in reused}
                 if new or document.media_type is MediaType.HTML:
                     parsed = await self._run(self.parser.parse, path, document.media_type, new)
+        if self.vision and parsed:
+            parsed = await self.vision.improve(parsed)
         pages = [*reused.values(), *parsed]
         duration_ms = round((time.monotonic() - started) * 1000 / max(len(pages), 1))
 
@@ -117,15 +125,35 @@ class Ingestion:
         tables, table_issues = await self._run(
             build_tables, document_id, _page_elements(pages, elements)
         )
-        issues = [*check_pages(pages, elements, self.settings), *table_issues]
+        details, detail_issues = await self._read_details(pages, elements)
+        issues = [*check_pages(pages, elements, self.settings), *table_issues, *detail_issues]
         for table in tables:
             await self.storage.upload(
                 table_values_key(document_id, table.id),
                 BytesIO(write_table(table.values)),
                 "application/vnd.apache.parquet",
             )
-        outcome = await self._save_tables(document_id, pages, tables, issues)
+        outcome = await self._save_tables(document_id, pages, tables, details, issues)
         await self._continue(document_id, outcome)
+
+    async def _read_details(
+        self, pages: Sequence[Page], elements: dict[int, list[Element]]
+    ) -> tuple[list[Detail], list[Issue]]:
+        if self.details is None:
+            return [], []
+        texts = [
+            PageText(
+                number=page.number,
+                # A figure's text is a description, not what is printed.
+                text="\n".join(
+                    element.text
+                    for element in elements.get(page.number, [])
+                    if element.kind is not ElementKind.FIGURE
+                ),
+            )
+            for page in pages
+        ]
+        return await self.details.read(texts)
 
     async def index_document(self, document_id: UUID) -> None:
         document = await self._claim_stage(document_id, DocumentStatus.INDEXING)
@@ -219,6 +247,16 @@ class Ingestion:
             event = DocumentEvent(status=DocumentStatus.PARSING, page_count=page_count)
 
         async with self.sessions.begin() as session:
+            if event.status is DocumentStatus.PARSING:
+                await lock_owner(session, document.owner_id)
+                if rejection := await self._over_page_limit(session, document, page_count or 1):
+                    logger.info("Rejected %s: %s", document.id, rejection.code)
+                    values = {
+                        "status": DocumentStatus.FAILED,
+                        "error_code": rejection.code,
+                        "error_message": rejection.message,
+                    }
+                    event = DocumentEvent(status=DocumentStatus.FAILED, error_code=rejection.code)
             updated = await session.scalar(
                 update(Document)
                 .where(Document.id == document.id, Document.status == DocumentStatus.INSPECTING)
@@ -234,6 +272,26 @@ class Ingestion:
                     for number in range(1, (page_count or 1) + 1)
                 )
         await self.events.publish(document.id, event)
+
+    async def _over_page_limit(
+        self, session: AsyncSession, document: Document, page_count: int
+    ) -> DocumentRejectedError | None:
+        """HTML counts as one page here, because its pages are known only after parsing."""
+        used = await session.scalar(
+            select(func.coalesce(func.sum(Document.page_count), 0)).where(
+                Document.owner_id == document.owner_id,
+                Document.id != document.id,
+                Document.status != DocumentStatus.FAILED,
+            )
+        )
+        limit = self.settings.max_pages_per_user
+        if (used or 0) + page_count <= limit:
+            return None
+        return DocumentRejectedError(
+            "page_limit_reached",
+            f"This document has {page_count} pages, and your documents already hold {used} of "
+            f"the {limit} pages allowed. Delete documents to make room, then upload it again.",
+        )
 
     async def _pending_batches(self, document_id: UUID) -> list[list[int]]:
         async with self.sessions() as session:
@@ -361,6 +419,7 @@ class Ingestion:
         document_id: UUID,
         pages: Sequence[Page],
         tables: Sequence[BuiltTable],
+        details: Sequence[Detail],
         issues: Sequence[Issue],
     ) -> Document | Deleted | None:
         async with self.sessions.begin() as session:
@@ -372,6 +431,9 @@ class Ingestion:
             await session.execute(delete(Table).where(Table.document_id == document_id))
             await session.execute(
                 delete(DocumentIssue).where(DocumentIssue.document_id == document_id)
+            )
+            await session.execute(
+                delete(DocumentDetail).where(DocumentDetail.document_id == document_id)
             )
             session.add_all(
                 Table(
@@ -387,6 +449,16 @@ class Ingestion:
                     flags=list(table.flags),
                 )
                 for position, table in enumerate(tables)
+            )
+            session.add_all(
+                DocumentDetail(
+                    document_id=document_id,
+                    position=position,
+                    name=detail.name,
+                    value=detail.value,
+                    page=detail.page,
+                )
+                for position, detail in enumerate(details)
             )
             session.add_all(
                 DocumentIssue(
@@ -572,6 +644,7 @@ def _record_result(row: Page, page: ParsedPage | None, duration_ms: int) -> None
     row.ocr_confidence = page.ocr_confidence
     row.source_dpi = page.source_dpi
     row.rotation = page.rotation
+    row.turned = page.turned
     row.text_coverage = page.text_coverage
     row.unread = [region.model_dump() for region in page.unread]
     row.duration_ms = duration_ms
@@ -593,6 +666,8 @@ def _element_rows(document_id: UUID, page: ParsedPage) -> list[Element]:
             right=element.region.right,
             bottom=element.region.bottom,
             table=element.table.model_dump(mode="json") if element.table else None,
+            read_by_model=element.read_by_model,
+            approximate=element.approximate,
         )
         for position, element in enumerate(page.elements)
     ]

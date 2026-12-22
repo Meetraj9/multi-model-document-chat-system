@@ -516,7 +516,7 @@ name = "docchat-ai"
 version = "0.1.0"
 source = { editable = "services/ai" }
 dependencies = [
-    { name = "docchat-core", extra = ["tracing"] },
+    { name = "docchat-core", extra = ["models", "tracing"] },
     { name = "duckdb" },
     { name = "fastapi" },
     { name = "langchain" },
@@ -529,7 +529,7 @@ dependencies = [
 
 [package.metadata]
 requires-dist = [
-    { name = "docchat-core", extras = ["tracing"], editable = "packages/core" },
+    { name = "docchat-core", extras = ["models", "tracing"], editable = "packages/core" },
     { name = "duckdb", specifier = ">=2.0" },
     { name = "fastapi", specifier = ">=0.168" },
     { name = "langchain", specifier = ">=1.7" },
@@ -576,6 +576,9 @@ dependencies = [
 ]
 
 [package.optional-dependencies]
+models = [
+    { name = "langchain-openai" },
+]
 tracing = [
     { name = "mlflow-tracing" },
 ]
@@ -584,6 +587,7 @@ tracing = [
 requires-dist = [
     { name = "alembic", specifier = ">=1.20" },
     { name = "httpx", specifier = ">=0.28" },
+    { name = "langchain-openai", marker = "extra == 'models'", specifier = ">=1.8" },
     { name = "mlflow-tracing", marker = "extra == 'tracing'", specifier = ">=3.19" },
     { name = "psycopg", extras = ["binary"], specifier = ">=3.3" },
     { name = "pyarrow", specifier = ">=26" },
@@ -593,7 +597,7 @@ requires-dist = [
     { name = "taskiq", specifier = ">=0.13" },
     { name = "taskiq-redis", specifier = ">=1.2" },
 ]
-provides-extras = ["tracing"]
+provides-extras = ["tracing", "models"]
 
 [[package]]
 name = "docchat-embedding"
@@ -625,7 +629,7 @@ name = "docchat-worker"
 version = "0.1.0"
 source = { editable = "services/worker" }
 dependencies = [
-    { name = "docchat-core", extra = ["tracing"] },
+    { name = "docchat-core", extra = ["models", "tracing"] },
     { name = "docling", extra = ["htmlrender", "rapidocr"] },
     { name = "numpy" },
     { name = "opencv-python-headless" },
@@ -639,7 +643,7 @@ dependencies = [
 
 [package.metadata]
 requires-dist = [
-    { name = "docchat-core", extras = ["tracing"], editable = "packages/core" },
+    { name = "docchat-core", extras = ["models", "tracing"], editable = "packages/core" },
     { name = "docling", extras = ["htmlrender", "rapidocr"], specifier = ">=2.159" },
     { name = "numpy", specifier = ">=2.5.5" },
     { name = "opencv-python-headless", specifier = ">=5.1.0.95" },

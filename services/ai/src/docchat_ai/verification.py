@@ -1,11 +1,12 @@
 from collections.abc import Sequence
 from dataclasses import dataclass
 
-from docchat_core.conversations import Citation, Claim
+from docchat_core.conversations import Chart, Citation, Claim
 
+from docchat_ai.charts import ChartRules, build_chart
 from docchat_ai.evidence import CitationError, Evidence, QuerySource, Source
 from docchat_ai.numbers import KnownNumber, find_numbers, is_supported
-from docchat_ai.schemas import ProposedAnswer, ProposedClaim
+from docchat_ai.schemas import Coverage, ProposedAnswer, ProposedClaim
 
 # Constants of a formula, such as "* 100" or "/ 4", need no source.
 _LARGEST_CONSTANT = 100
@@ -23,22 +24,35 @@ class CheckedAnswer:
     claims: list[Claim]
     problems: list[Problem]
     missing: str | None
+    coverage: Coverage
+    chart: Chart | None
 
 
-def check_answer(answer: ProposedAnswer, evidence: Evidence, question: str) -> CheckedAnswer:
+def check_answer(
+    answer: ProposedAnswer, evidence: Evidence, question: str, charts: ChartRules
+) -> CheckedAnswer:
     claims: list[Claim] = []
     problems: list[Problem] = []
+    cited: set[str] = set()
     for proposed in answer.claims:
         try:
             claims.append(_check_claim(proposed, evidence, question))
         except CitationError as error:
             problems.append(Problem(proposed.text, str(error)))
+        else:
+            cited.update(citation.source for citation in proposed.citations)
+    chart = None
+    if answer.chart:
+        try:
+            chart = build_chart(answer.chart, evidence, cited, charts)
+        except CitationError as error:
+            problems.append(Problem(f"The chart {answer.chart.title}", str(error)))
     missing = (answer.missing or "").strip() or None
     if missing and _unsupported(missing, list(evidence.sources.values()), question):
         # A figure that no tool returned must not reach the user in this way either.
         problems.append(Problem(missing, 'a number in "missing" is in none of the sources'))
         missing = None
-    return CheckedAnswer(claims, problems, missing)
+    return CheckedAnswer(claims, problems, missing, answer.coverage, chart)
 
 
 def _check_claim(proposed: ProposedClaim, evidence: Evidence, question: str) -> Claim:

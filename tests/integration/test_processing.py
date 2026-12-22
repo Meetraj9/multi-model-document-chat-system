@@ -15,6 +15,7 @@ from docchat_core.content import ElementContent, ElementKind, Region
 from docchat_core.database import SessionFactory
 from docchat_core.documents import (
     Document,
+    DocumentDetail,
     DocumentStatus,
     Element,
     MediaType,
@@ -26,15 +27,18 @@ from docchat_core.documents import (
 from docchat_core.embedding import EmbeddingClient, EmbeddingError, EmbeddingsResponse
 from docchat_core.events import DocumentEvent, IngestionEvents
 from docchat_core.index import ChunkIndex
+from docchat_core.issues import Issue
 from docchat_core.queue import TaskName
 from docchat_core.search import search_passages
 from docchat_core.settings import CoreSettings
 from docchat_core.storage import FileStorage, Folder, StorageError
+from docchat_worker.details import Detail, DetailsReader, PageText
 from docchat_worker.indexing import DocumentIndexer
 from docchat_worker.ingestion import Deleted, Ingestion
 from docchat_worker.parsing import PageParser, PagePreview, ParsedPage
 from docchat_worker.reuse import PageReuse
 from docchat_worker.settings import WorkerSettings
+from docchat_worker.vision import VisionReader
 from PIL import Image
 from redis.asyncio import Redis
 from sqlalchemy import delete, select, update
@@ -643,3 +647,57 @@ async def test_changing_the_embedding_model_fills_a_new_collection(
     assert len(await search(ingestion, "page")) == 3
     embedder.model = old
     assert len(await search(ingestion, "page")) == 3
+
+
+async def test_documents_cannot_pass_the_page_limit_together(ingestion: Ingestion) -> None:
+    limited = replace(
+        ingestion, settings=ingestion.settings.model_copy(update={"max_pages_per_user": 5})
+    )
+    documents = [await add_document(limited, pages=3) for _ in range(2)]
+    await asyncio.gather(*(limited.process_document(item) for item in documents))
+    loaded = [(await load(limited, item))[0] for item in documents]
+    assert sorted(document.status for document in loaded) == sorted(
+        [DocumentStatus.PARSING, DocumentStatus.FAILED]
+    )
+    (refused,) = [document for document in loaded if document.status is DocumentStatus.FAILED]
+    assert refused.error_code == "page_limit_reached"
+    assert refused.error_message and "3 pages" in refused.error_message
+
+
+class StubVision:
+    async def improve(self, pages: list[ParsedPage]) -> list[ParsedPage]:
+        update = {"read_by_model": True, "approximate": True}
+        return [
+            replace(page, elements=[element.model_copy(update=update) for element in page.elements])
+            for page in pages
+        ]
+
+
+class StubDetails:
+    async def read(self, pages: list[PageText]) -> tuple[list[Detail], list[Issue]]:
+        return [Detail(name="title", value=pages[0].text, page=pages[0].number)], []
+
+
+async def test_model_readings_and_details_are_stored_and_reused(ingestion: Ingestion) -> None:
+    ingestion = replace(
+        ingestion,
+        vision=cast(VisionReader, StubVision()),
+        details=cast(DetailsReader, StubDetails()),
+    )
+    first = await add_document(ingestion, pages=2, owner="a", sha256="2" * 64)
+    await process(ingestion, first)
+    second = await add_document(ingestion, pages=2, owner="b", sha256="2" * 64)
+    await process(ingestion, second)
+
+    async with ingestion.sessions() as session:
+        for document_id in (first, second):
+            elements = await session.scalars(
+                select(Element).where(Element.document_id == document_id)
+            )
+            assert [(e.content.read_by_model, e.content.approximate) for e in elements] == [
+                (True, True)
+            ] * 2
+            details = await session.scalars(
+                select(DocumentDetail).where(DocumentDetail.document_id == document_id)
+            )
+            assert [(d.name, d.value, d.page) for d in details] == [("title", "page 1", 1)]

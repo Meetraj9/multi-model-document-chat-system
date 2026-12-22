@@ -39,7 +39,17 @@ MLflow receives traces from the workers, ai and mcp.
 
 **Async.** Docling's converter is a blocking, CPU-heavy call, so each worker process parses one batch at a time on its own thread. The API stays responsive because it only queues the work. `docling-serve` does offer async jobs with a Redis queue, but tracks jobs per conversion request. We need checkpoints per page, so we call the library directly with `page_range`.
 
-**OCR.** Docling with RapidOCR on pages that lack usable text. Text direction is judged for the whole page, not line by line: the line-by-line default read `-7` upside down, while the page-level check also reads scans turned by 90, 180 or 270 degrees. From phase 7, regions with low OCR confidence go to a vision model, keeping Docling's coordinates. If scanned volume grows, PaddleOCR-VL on a GPU worker is the next step.
+**OCR.** Docling with RapidOCR on pages that lack usable text. Text direction is judged for the whole page, not line by line: the line-by-line default read `-7` upside down, while the page-level check also reads scans turned by 90, 180 or 270 degrees. A page whose text is turned is turned upright and parsed again, so its reading order and tables come out right; citations point at the upright image, and the page records how far it was turned. If scanned volume grows, PaddleOCR-VL on a GPU worker is the next step.
+
+**Vision model.** After parsing, the worker sends crops of three kinds of region to GPT-6 Luna (section 10), with structured output:
+
+- figures, which come back as a description and, for a chart, its values;
+- text on pages read with low OCR confidence;
+- tables on such pages, and tables whose layout the table checks doubt (values in the header, a missing row label, merged cells).
+
+Docling keeps the positions; the model replaces only the text or cells. Everything it read is marked as read by a model, and chart values as estimates. Both marks are stored with the element and go into the text that is searched and shown to the answering model, so an answer can say a value is approximate. A table the model read has no cell positions, so its citations show the whole table. If a call fails, the parser's reading is kept and the page's issue still says the region was not read.
+
+Values on charts without printed labels are read from the axis at each labelled point. On one chart page tested, the description and 60 values came back in one call; they are estimates, not a substitute for the data behind the chart.
 
 **Speed and load.** Measured on Apple's 80-page 2022 10-K:
 
@@ -69,7 +79,7 @@ MLflow receives traces from the workers, ai and mcp.
 
 - 25 of the 28 full pages kept at least 95% of the labelled words.
 - Docling's second table model (TableFormer V2) was worse on the digital set (0.77 and 0.71), so the default is kept.
-- **Known weak spots:** very low-resolution images, where rows merge, and tables printed sideways on an upright page, where rows and columns are mixed up. Landscape pages stored with a rotation read correctly. On a scan that is itself turned, the text is read correctly but its order and tables are not. All of these are flagged (section 4).
+- **Known weak spots:** very low-resolution images, where rows merge, and tables printed sideways on an upright page, where rows and columns are mixed up. Landscape pages stored with a rotation read correctly, and so do scans that are themselves turned (a sideways scan of a manual page gave its 5 × 12 table correctly after turning). The weak spots are flagged (section 4); the doubtful tables among them go to the vision model.
 
 ## 2. Checkpoints, retries and lost data
 
@@ -254,7 +264,7 @@ Claims are streamed **after** each one passes. Streaming raw tokens would show u
 
 **Failures.** `ai` updates a heartbeat while it works. If it stops, another replica ends the question with an error after a minute, and the user can ask again. The same heartbeat notices a cancelled question. A failed or cancelled question leaves nothing in the conversation.
 
-**Usage** is stored for each question: calls, tokens, cost and time. The daily token limit reads a separate table, so deleting a conversation does not reset it. Reading documents uses no paid model; the time of each page is stored, and the time of each stage is in its trace.
+**Usage** is stored for each question: calls, tokens, cost and time. The daily limits read a separate table, so deleting a conversation does not reset them. Reading documents calls the paid model only for the regions in section 1 and for a document's details; the time of each page is stored, and the time of each stage is in its trace.
 
 **Live results** on the 28 questions about several years of reports, GPT-6 Luna, 21 December 2026, last run:
 
@@ -269,9 +279,13 @@ Claims are streamed **after** each one passes. Streaming raw tokens would show u
 
 On 15 questions about other kinds of document, 14 cited the expected page. The other did not name a company, and the answer came from a different document that fits it.
 
-**Guardrails.** From phase 7, a structured relevance check runs before the agent, and follow-up questions are judged with their conversation. Tools are read-only, which limits the effect of instructions hidden in documents.
+**Coverage.** The answer states whether it covers all, part or none of the question. Facts that are only related to a missing answer do not make it partly answered: the system refuses instead, and names what is missing. "Partly answered" means some part of what was asked is answered.
 
-**Charts.** Added in phase 7. The model produces a validated Vega-Lite specification and the browser renders it. It refers to a stored query result instead of retyping values, so the chart matches the cited data. This runs no generated code in the browser and needs no image model, so it works on free tiers.
+**Quotes.** A quote may join exact parts of one source with an ellipsis; each part must be in the source. A quote that falls inside a table is cited as the cells of the numbers it states, in the quoted rows, so the reader sees the row and column a value came from. A number cannot be proven by the opening words of a document, or by its details: it must be cited to the page that prints it.
+
+**Guardrail.** A relevance check runs before the agent, with low reasoning effort and structured output. It sees each document's details and first words, the passages a search for the question returns, and the conversation, so a follow-up is judged with its context. Documents' first words alone were not enough: two questions about facts deep inside a report were wrongly declined until the search passages were added. When in doubt it lets the question through, because a wrong refusal is worse than an answer that finds nothing. A declined question gets the status `declined` and a fixed reply. Measured over three runs of the evaluation set, it wrongly declined none of the 67 related questions and let none of the 7 unrelated ones through. It adds one model call per question. Tools are read-only, which limits the effect of instructions hidden in documents.
+
+**Charts.** The model proposes a chart only as a choice: which query result, which mark (bar, line, point or area) and which columns. Code builds the Vega-Lite specification from the stored rows, so the chart cannot show a value that is not in the cited data. It is refused if the result is not cited by a verified claim, was cut short, has too many rows, or names a missing or non-numeric column. The specification is stored with the answer and sent as its own event; the browser renders it. No generated code runs, and no image model is needed.
 
 ## 9. MCP and authorization
 
@@ -306,9 +320,11 @@ Workers and everything that searches need embeddings. They call one shared embed
 
 **LLM: GPT-6 Luna** ($0.10 in / $0.50 out per 1M tokens), which supports structured outputs, tools, streaming and image input. Measured on the questions in section 8, one costs about $0.001, because most input is repeated between calls and billed at the cached price of $0.01.
 
-Luna accepts tools together with reasoning only through the Responses API. We send `store=false`, so no conversation is stored there for later calls, and pass its encrypted reasoning back between calls. Questions and what the tools return for them (passages, pages, table rows) are sent to OpenAI.
+Luna accepts tools together with reasoning only through the Responses API. We send `store=false`, so no conversation is stored there for later calls, and pass its encrypted reasoning back between calls. Questions and what the tools return for them (passages, pages, table rows) are sent to OpenAI. So are, from the worker, crops of page images (section 1) and the text of each document's first pages, from which its details are read.
 
-The model name comes from settings. All calls pass through a limiter in Redis that every replica shares, with a daily token budget per user. Its defaults, 300 requests and 400K tokens a minute, are deliberately low: set them to the limits of the account, because about ten questions at once already wait for them. The brief asks for a design that respects free-tier limits, and the same limiter and budgets provide that. Free tiers were considered and not chosen: Gemini Flash allows about 20 requests a day (third-party reading), and Groq's 8K tokens per minute is too small for document context.
+**Document details.** The worker reads the facts that identify a document from the text of its first pages: title, kind of document, dates and period, organisations, people, places and identifiers. They are stored as name and value pairs with their page. A value is kept only if its words appear in that order on the page given; figure descriptions, which the model wrote, are not part of that text. The agent sees the details when it lists documents, which helps it choose between, for example, several years of the same report; the guardrail sees them too. They are read once per document, also when its pages are reused, because one call on a few pages costs little.
+
+The model name comes from settings. All calls, from `ai` and from the workers, pass through one limiter in Redis that every replica shares; it lives in the core package for that reason. Its defaults, 300 requests and 400K tokens a minute, are deliberately low: set them to the limits of the account, because about ten questions at once already wait for them. The brief asks for a design that respects free-tier limits, and the same limiter and budgets provide that. Free tiers were considered and not chosen: Gemini Flash allows about 20 requests a day (third-party reading), and Groq's 8K tokens per minute is too small for document context.
 
 ## 11. Observability and evaluation
 
@@ -321,12 +337,12 @@ Each answer trace records `pages_seen`: the pages whose content a tool returned.
 `uv run python -m evals.answers.run FOLDER --repeat N` uploads the corpus (checked by SHA-256), asks every question through the running API as a dedicated evaluation user, scores the answers with `mlflow.genai.evaluate`, logs a run and a Markdown report per repeat, and exits non-zero if any question fails. Questions are an MLflow dataset named by the hash of the question file, so a changed question set is a new dataset. MLflow sits in its own dependency group, kept out of the service images.
 
 - **Corpus.** 13 documents in `evals/retrieval/documents.json`, with source, licence and hash: company filings (5, 38%), research papers, public guidance, a technical handbook, government statistics, scanned forms and a web page. The files are not in the repository.
-- **Questions.** 67 in `evals/answers/questions.json`: lookups, calculations, comparisons across years and documents, trends, narrative, multi-turn follow-ups (earlier turns are asked first in the same conversation), false premises and unanswerable. 32 are held out and reported separately; scanned forms are held out entirely. Every question is tagged with its kind of document, and results are reported by split and by kind.
-- **Deterministic checks decide pass or fail.** Each expected value must be stated within its tolerance; a number printed with a scale word ("97.0 billion") may be rounded to its printed precision. Each evidence group must be cited on at least one of its pages; a group lists every page that states the fact, so a correct citation from another document is accepted. Unanswerable questions must be refused, answerable ones must not be.
+- **Questions.** 74 in `evals/answers/questions.json`: lookups, calculations, comparisons across years and documents, trends, narrative, multi-turn follow-ups (earlier turns are asked first in the same conversation), false premises, unanswerable, and 7 that have nothing to do with the documents, which the guardrail must decline. 36 are held out and reported separately; scanned forms are held out entirely. Every question is tagged with its kind of document, and results are reported by split and by kind.
+- **Deterministic checks decide pass or fail.** Each expected value must be stated within its tolerance; a number printed with a scale word ("97.0 billion") may be rounded to its printed precision. Each evidence group must be cited on at least one of its pages; a group lists every page that states the fact, so a correct citation from another document is accepted. Unanswerable questions must be refused, answerable ones must not be, and only unrelated ones may be declined.
 - **Judges** report groundedness and completeness but do not decide pass or fail. Groundedness sees each claim with its cited evidence as the reader would: file and page, quote, table title, scale and cells, and any calculation. Completeness sees the question and the facts expected. The judge is the same model as the one answering, which may share its blind spots; the reports show each rationale so a person can check a sample. On the baseline, a person agreed with two of three sampled "not grounded" verdicts; the third asked a quote to repeat a year that its document gives in its own context.
-- **Cause of failure** is assigned by rule, in order: a service error; claims removed by verification (`verification`); an expected value missing from the parsed text of its pages (`table` if those pages have tables, else `parsing`); an expected page never returned to the model (`retrieval`); otherwise `reasoning`. The rule is a first sort; table header errors show up as `reasoning` because the wrong value is in the parsed text.
+- **Cause of failure** is assigned by rule, in order: a service error; a related question declined or an unrelated one answered (`guardrail`); claims removed by verification (`verification`); an expected value missing from the parsed text of its pages (`table` if those pages have tables, else `parsing`); an expected page never returned to the model (`retrieval`); otherwise `reasoning`. The rule is a first sort; table header errors show up as `reasoning` because the wrong value is in the parsed text.
 - **Variance.** `--repeat` runs the set again and lists the questions whose outcome changed between runs.
-- **Cost.** One run uses about 1.5 million model tokens, mostly cached, so the evaluation user needs a higher `DAILY_TOKENS_PER_USER`.
+- **Cost.** One run uses about 1.5 million model tokens, mostly cached, and costs about $0.06, so the evaluation user needs higher `DAILY_TOKENS_PER_USER` and `DAILY_QUESTIONS_PER_USER`.
 
 ## 12. Data
 
@@ -358,4 +374,20 @@ Cells are read from the HTML itself, so there is no OCR or table-detection error
 
 ## 13. Limits
 
-Proposed defaults, all configurable: 50 MB and 300 pages per file, 20 documents per user, 500 new pages per user per day, 2 concurrent ingestions, 20 questions per hour. Built so far: file size, and 2 million model tokens per user per day.
+All configurable. A limit that is reached returns HTTP 429 with a code, a message and, for the daily limits, when it resets.
+
+| Limit | Default | Checked by |
+|---|---|---|
+| File size | 50 MB | API, while the upload streams |
+| Documents per user | 200 | API |
+| Documents being processed per user | 5 | API |
+| Pages per user, all documents together | 10,000 | worker, once the page count is known |
+| Questions per user in 24 hours | 300 | API |
+| Model tokens per user in 24 hours | 2 million | API, from stored usage |
+| Model requests and tokens per minute, whole account | 300 and 400K | shared limiter (section 10) |
+
+- The daily limits are rolling 24-hour windows. The reset time given is when enough of the questions or tokens in the window have left it, so it is exact rather than midnight.
+- Checks and writes for one user run under a Postgres advisory lock on the user id, held for the transaction. Without it, simultaneous uploads or questions could all pass the check before any of them is written. Tests send requests at once and confirm that exactly the allowed number succeed.
+- A question reserves its usage row in the same transaction as the check, so it counts before it is answered. A question that cannot be queued gives the row back.
+- A document is counted against the page limit when the worker has counted its pages. An HTML file counts as one page until it is rendered, because its page count is not known before. A document over the limit fails with `page_limit_reached`, and its pages are not parsed.
+- The per-user token limit counts answering only. Reading documents (vision and details) is not charged to the user; the account-wide limiter covers it.

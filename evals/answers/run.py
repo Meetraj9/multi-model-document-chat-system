@@ -46,9 +46,11 @@ Answer "yes" if every claim is supported by its own evidence: each figure, label
 relation in the claim must follow from that evidence. Read the evidence in the context of the
 document it comes from: a quote need not repeat what its document is about, such as the
 organisation, country or reporting period that the document covers. Wording that means the same
-as the evidence is supported. A calculation supports a claim when its inputs are in the evidence
-and its result is shown. Answer "no" if any claim says more than its evidence or gives a figure a
-different meaning than the evidence does.
+as the evidence is supported. A calculation supports a claim when its inputs are in the evidence,
+its result is shown, and its operation computes what the claim says it does: a difference
+subtracts, a share divides by the right total, and signs of the inputs are respected. Answer
+"no" if any claim says more than its evidence or gives a figure a different meaning than the
+evidence does.
 """
 
 COMPLETENESS = """\
@@ -120,7 +122,9 @@ class Answer(BaseModel):
         ]
 
 
-Cause = Literal["service", "parsing", "table", "retrieval", "verification", "reasoning"]
+Cause = Literal[
+    "service", "guardrail", "parsing", "table", "retrieval", "verification", "reasoning"
+]
 
 
 class Graded(BaseModel):
@@ -416,6 +420,8 @@ def _cause(
     """The first stage that went wrong, judged from what the system stored and traced."""
     if answer.status == "failed":
         return "service"
+    if (answer.status == "declined") == question.related:
+        return "guardrail"
     if answer.removed_claims:
         return "verification"
     if question.answerable and question.values:
@@ -485,6 +491,8 @@ def _report(graded: list[Graded]) -> str:
         f"Answers cost ${costs:.4f}; median time {times[len(times) // 2] / 1000:.1f} s, "
         f"longest {times[-1] / 1000:.1f} s.",
         "",
+        _guardrail(graded),
+        "",
         "## Failures by cause",
         "",
     ]
@@ -494,6 +502,17 @@ def _report(graded: list[Graded]) -> str:
     for item in graded:
         lines += _details(item)
     return "\n".join(lines)
+
+
+def _guardrail(graded: list[Graded]) -> str:
+    related = [item for item in graded if item.question.related]
+    unrelated = [item for item in graded if not item.question.related]
+    blocked = sum(item.answer.status == "declined" for item in related)
+    missed = sum(item.answer.status != "declined" for item in unrelated)
+    return (
+        f"Guardrail: {blocked} of {len(related)} questions about the documents wrongly declined; "
+        f"{missed} of {len(unrelated)} unrelated questions let through."
+    )
 
 
 def _row(name: str, items: list[Graded]) -> str:

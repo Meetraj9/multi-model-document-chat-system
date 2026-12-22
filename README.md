@@ -16,7 +16,7 @@ cp .env.example .env    # then set OPENAI_API_KEY
 docker compose up --build
 ```
 
-Answers use an OpenAI model: each question, and the text and table rows found for it, are sent to OpenAI. Everything else runs on your machine. The rate limits in `.env` are low by default; raise them to those of your account.
+Answers use an OpenAI model: each question, and the text and table rows found for it, are sent to OpenAI. The worker also sends crops of figures, poorly scanned text and doubtful tables, and the text of each document's first pages to read its details. Everything else runs on your machine. The rate limits in `.env` are low by default; raise them to those of your account.
 
 The API is at http://localhost:8000, with its documentation at `/docs`. MLflow shows how each answer was made at http://localhost:55000. Until sign-in is added, requests identify the user with an `X-User-Id` header. Do not expose it beyond your own machine.
 
@@ -49,4 +49,4 @@ uv run python -m evals.retrieval.run FOLDER                    # does search fin
 uv run python -m evals.answers.run FOLDER --repeat 3   # are the answers right
 ```
 
-The second command asks the questions in [evals/answers/questions.json](evals/answers/questions.json) through the API, checks values, cited pages and refusals, and asks two judges for groundedness and completeness. Results go to MLflow and to `data/evaluation/reports`. It exits with 1 if any question fails. One run uses about 1.5 million model tokens, so raise `DAILY_TOKENS_PER_USER` before repeating it.
+The second command asks the questions in [evals/answers/questions.json](evals/answers/questions.json) through the API, checks values, cited pages and refusals, and asks two judges for groundedness and completeness. Results go to MLflow and to `data/evaluation/reports`. It exits with 1 if any question fails. One run asks 74 questions and uses about 1.5 million model tokens, so raise `DAILY_TOKENS_PER_USER` and `DAILY_QUESTIONS_PER_USER` before repeating it.

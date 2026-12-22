@@ -140,6 +140,7 @@ def _finish(
             TableFlag.HEADER_INFERRED: table.header_inferred,
             TableFlag.NO_HEADER: not table.has_header,
             TableFlag.JOINED: len(joined.parts) > 1,
+            TableFlag.READ_BY_MODEL: any(part.read_by_model for part in joined.parts),
         }.items()
         if applies
     ]

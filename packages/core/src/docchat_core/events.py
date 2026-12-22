@@ -8,7 +8,7 @@ from pydantic import BaseModel
 from redis.asyncio import Redis
 from redis.exceptions import RedisError
 
-from docchat_core.conversations import Citation, MessageStatus, Usage
+from docchat_core.conversations import Chart, Citation, MessageStatus, Usage
 from docchat_core.documents import DocumentStatus, PageMethod, PageStatus
 
 logger = logging.getLogger(__name__)
@@ -50,6 +50,12 @@ class ClaimEvent(BaseModel):
     citations: list[Citation]
 
 
+class ChartEvent(BaseModel):
+    """Follows the claims whose query result it draws."""
+
+    chart: Chart
+
+
 class RefusalEvent(BaseModel):
     """What the documents do not say. It follows the claims if part of the question is answered."""
 
@@ -69,7 +75,7 @@ class ErrorEvent(BaseModel):
 
 type _Entry = tuple[bytes, dict[bytes, bytes]]
 type IngestionEvent = DocumentEvent | PageEvent
-type AnswerEvent = StatusEvent | ClaimEvent | RefusalEvent | DoneEvent | ErrorEvent
+type AnswerEvent = StatusEvent | ClaimEvent | ChartEvent | RefusalEvent | DoneEvent | ErrorEvent
 
 
 class EventLog[E: BaseModel]:
@@ -132,6 +138,7 @@ class AnswerEvents(EventLog[AnswerEvent]):
             {
                 "status": StatusEvent,
                 "claim": ClaimEvent,
+                "chart": ChartEvent,
                 "refusal": RefusalEvent,
                 "done": DoneEvent,
                 "error": ErrorEvent,

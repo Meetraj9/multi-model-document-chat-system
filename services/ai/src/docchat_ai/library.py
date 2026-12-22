@@ -9,7 +9,7 @@ from uuid import UUID
 from docchat_core.chunks import ChunkKind
 from docchat_core.content import ElementContent, ElementKind
 from docchat_core.database import SessionFactory
-from docchat_core.documents import Document, DocumentStatus, Element, Table
+from docchat_core.documents import Document, DocumentDetail, DocumentStatus, Element, Table
 from docchat_core.index import ChunkIndex
 from docchat_core.search import FoundPassage, search_passages
 from docchat_core.storage import FileStorage
@@ -25,6 +25,14 @@ class NotFoundError(Exception):
     pass
 
 
+class DetailSummary(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
+    name: str
+    value: str
+    page: int
+
+
 class DocumentSummary(BaseModel):
     id: UUID
     filename: str
@@ -32,6 +40,8 @@ class DocumentSummary(BaseModel):
     page_count: int | None
     # The first words of the document, which usually say what it is.
     opening: str
+    # Facts such as its title and dates, each as printed on a page.
+    details: list[DetailSummary]
 
 
 class TableSummary(BaseModel):
@@ -95,6 +105,13 @@ class Library:
             ):
                 if len(words[document_id]) < _OPENING_CHARACTERS:
                     words[document_id] += " ".join(text.split()) + " "
+            details: dict[UUID, list[DetailSummary]] = defaultdict(list)
+            for detail in await session.scalars(
+                select(DocumentDetail)
+                .where(DocumentDetail.document_id.in_([document.id for document in documents]))
+                .order_by(DocumentDetail.document_id, DocumentDetail.position)
+            ):
+                details[detail.document_id].append(DetailSummary.model_validate(detail))
         return [
             DocumentSummary(
                 id=document.id,
@@ -102,6 +119,7 @@ class Library:
                 status=document.status,
                 page_count=document.page_count,
                 opening=words[document.id][:_OPENING_CHARACTERS].strip(),
+                details=details[document.id],
             )
             for document in documents
         ]

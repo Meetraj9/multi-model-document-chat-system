@@ -1,10 +1,10 @@
 from collections import defaultdict
 from collections.abc import AsyncIterator, Sequence
-from datetime import timedelta
-from uuid import UUID
+from uuid import UUID, uuid4
 
 from docchat_core.conversations import (
     ACTIVE_MESSAGE_STATUSES,
+    Chart,
     Citation,
     Claim,
     Conversation,
@@ -13,9 +13,11 @@ from docchat_core.conversations import (
     StoredCitation,
     TokenUsage,
 )
+from docchat_core.database import lock_owner
 from docchat_core.events import (
     FIRST_EVENT_ID,
     AnswerEvent,
+    ChartEvent,
     ClaimEvent,
     DoneEvent,
     ErrorEvent,
@@ -25,18 +27,14 @@ from sqlalchemy import delete, func, select, update
 from sqlalchemy.exc import IntegrityError
 
 from docchat_api.ai import AiUnavailableError
+from docchat_api.limits import check_questions
 from docchat_api.resources import Resources
 
 NEW_TITLE = "New conversation"
 _TITLE_LENGTH = 80
-_BUDGET_PERIOD = timedelta(hours=24)
 
 
 class AlreadyAnsweringError(Exception):
-    pass
-
-
-class BudgetReachedError(Exception):
     pass
 
 
@@ -82,14 +80,16 @@ async def delete_conversation(resources: Resources, conversation_id: UUID) -> No
 
 async def ask(resources: Resources, conversation: Conversation, question: str) -> Message:
     """Stores the question and hands it to the AI service, which answers in the background."""
-    if await _tokens_used(resources, conversation.owner_id) >= (
-        resources.settings.daily_tokens_per_user
-    ):
-        raise BudgetReachedError
-    message = Message(conversation_id=conversation.id, question=question)
+    owner_id = conversation.owner_id
+    message = Message(id=uuid4(), conversation_id=conversation.id, question=question)
     try:
         async with resources.sessions.begin() as session:
-            session.add(message)
+            await lock_owner(session, owner_id)
+            await check_questions(session, resources.settings, owner_id)
+            # Counted from now, so that simultaneous questions cannot pass the limit together.
+            session.add_all(
+                [message, TokenUsage(message_id=message.id, owner_id=owner_id, tokens=0)]
+            )
             await session.execute(
                 update(Conversation)
                 .where(Conversation.id == conversation.id)
@@ -121,17 +121,8 @@ async def _finish_queued(resources: Resources, message_id: UUID) -> None:
                 error_message="Questions cannot be answered right now.",
             )
         )
-
-
-async def _tokens_used(resources: Resources, owner_id: str) -> int:
-    async with resources.sessions() as session:
-        used = await session.scalar(
-            select(func.sum(TokenUsage.tokens)).where(
-                TokenUsage.owner_id == owner_id,
-                TokenUsage.created_at > func.now() - _BUDGET_PERIOD,
-            )
-        )
-    return used or 0
+        # A question that never started does not count against the user's limits.
+        await session.execute(delete(TokenUsage).where(TokenUsage.message_id == message_id))
 
 
 async def cancel(resources: Resources, message_id: UUID) -> None:
@@ -220,6 +211,8 @@ async def _stored(resources: Resources, message: Message) -> AsyncIterator[Answe
     claims = (await load_claims(resources, [message]))[message.id]
     for number, claim in enumerate(claims):
         yield ClaimEvent(position=number, text=claim.text, citations=claim.citations)
+    if message.chart:
+        yield ChartEvent(chart=Chart.model_validate(message.chart))
     if message.missing:
         yield RefusalEvent(reason=message.missing)
     if message.status is MessageStatus.FAILED:

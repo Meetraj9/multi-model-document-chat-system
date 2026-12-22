@@ -1,7 +1,6 @@
 """What the tools returned during one question, under short ids that the model can cite."""
 
 import re
-import unicodedata
 from collections import defaultdict
 from collections.abc import Iterator, Sequence
 from dataclasses import dataclass, field
@@ -10,7 +9,7 @@ from typing import Protocol
 from uuid import UUID
 
 import pyarrow as pa
-from docchat_core.content import ElementContent
+from docchat_core.content import ElementContent, Region, TableCell, normalised
 from docchat_core.conversations import Citation, QueryResult, SourceKind
 from docchat_core.search import FoundPassage
 from docchat_core.tables import ColumnKind, TablePlace, TableValue
@@ -20,8 +19,7 @@ from docchat_ai.numbers import KnownNumber, PrintedNumber, is_supported, numbers
 from docchat_ai.sql import QueryParts
 
 _MAX_CITED_CELLS = 24
-# A point between digits is kept, so that 1.5 does not equal 15.
-_IGNORED = re.compile(r"(?<!\d)\.|\.(?!\d)|[^\w.]|_")
+_ELLIPSIS = re.compile(r"…|\.{3,}")
 
 
 class CitationError(Exception):
@@ -39,7 +37,8 @@ class DocumentSource:
     document: DocumentSummary
 
     def numbers(self) -> Iterator[KnownNumber]:
-        yield from numbers_in(f"{self.document.filename} {self.document.opening}")
+        # Numbers in the opening must be cited from its page, which a reader can open.
+        yield from numbers_in(self.document.filename)
         if self.document.page_count is not None:
             yield KnownNumber(self.document.page_count)
 
@@ -69,14 +68,32 @@ class PassageSource:
     def cite(self, quote: str | None, stated: Sequence[PrintedNumber]) -> list[Citation]:
         wanted = require_quote(quote, self.text)
         passage = self.passage
-        quoted = [element.region for element in elements_with(wanted, self.elements)]
+        quoted = elements_with(wanted, self.elements)
+        if cells := [
+            citation
+            for element in quoted
+            if (
+                citation := table_quote(
+                    passage.document_id,
+                    passage.filename,
+                    passage.page,
+                    element,
+                    passage.table_id,
+                    quote,
+                    wanted,
+                    stated,
+                )
+            )
+        ]:
+            return cells
         return [
             Citation(
                 kind=SourceKind.PASSAGE,
                 document_id=passage.document_id,
                 filename=passage.filename,
                 places=[
-                    TablePlace(page=passage.page, region=item) for item in quoted or passage.regions
+                    TablePlace(page=passage.page, region=item)
+                    for item in [element.region for element in quoted] or passage.regions
                 ],
                 quote=quote,
                 table_id=passage.table_id,
@@ -98,6 +115,24 @@ class PageSource:
     def cite(self, quote: str | None, stated: Sequence[PrintedNumber]) -> list[Citation]:
         elements = self.page.elements
         wanted = require_quote(quote, "\n".join(element_text(element) for element in elements))
+        quoted = elements_with(wanted, elements)
+        if cells := [
+            citation
+            for element in quoted
+            if (
+                citation := table_quote(
+                    self.page.document_id,
+                    self.page.filename,
+                    self.page.page,
+                    element,
+                    self._table_at(element.region),
+                    quote,
+                    wanted,
+                    stated,
+                )
+            )
+        ]:
+            return cells
         return [
             Citation(
                 kind=SourceKind.PAGE,
@@ -105,11 +140,22 @@ class PageSource:
                 filename=self.page.filename,
                 places=[
                     TablePlace(page=self.page.page, region=element.region)
-                    for element in elements_with(wanted, elements) or elements
+                    for element in quoted or elements
                 ],
                 quote=quote,
             )
         ]
+
+    def _table_at(self, region: Region) -> UUID | None:
+        number = self.page.page
+        return next(
+            (
+                table.id
+                for table in self.page.tables
+                if any(place.page == number and place.region == region for place in table.places)
+            ),
+            None,
+        )
 
 
 @dataclass(frozen=True)
@@ -331,29 +377,75 @@ class Evidence:
 
 def element_text(element: ElementContent) -> str:
     if element.table is None:
-        return element.text
+        return element.note + element.text
     rows: dict[int, list[str]] = defaultdict(list)
     for cell in element.table.cells:
         rows[cell.row].append(" ".join(cell.text.split()))
-    return "\n".join(" | ".join(rows[number]) for number in sorted(rows))
+    return element.note + "\n".join(" | ".join(rows[number]) for number in sorted(rows))
 
 
-def elements_with(quote: str, elements: Sequence[ElementContent]) -> list[ElementContent]:
-    """The elements that hold a normalised quote, which can also run over several of them."""
+def table_quote(
+    document_id: UUID,
+    filename: str,
+    page: int,
+    element: ElementContent,
+    table_id: UUID | None,
+    quote: str | None,
+    parts: Sequence[str],
+    stated: Sequence[PrintedNumber],
+) -> Citation | None:
+    """A quote from a table is cited as the cells of its stated numbers, so their labels show."""
+    if element.table is None or not stated:
+        return None
+    body = [cell for cell in element.table.cells if not cell.is_column_header and cell.region]
+    touched = [
+        cell
+        for cell in body
+        if (text := normalised(cell.text)) and any(text in part for part in parts)
+    ]
+    # A row label is a better sign of the quoted row than a short number, which can occur anywhere.
+    rows = {cell.row for cell in touched if _has_letters(cell.text)} or {
+        cell.row for cell in touched
+    }
+    cells = [cell for cell in body if cell.row in rows and _states(cell, stated)]
+    if not cells:
+        return None
+    return Citation(
+        kind=SourceKind.TABLE,
+        document_id=document_id,
+        filename=filename,
+        places=[TablePlace(page=page, region=cell.region) for cell in cells if cell.region],
+        quote=quote,
+        table_id=table_id,
+    )
+
+
+def _states(cell: TableCell, stated: Sequence[PrintedNumber]) -> bool:
+    # The grid of a page does not say its scale, so only the digits are compared.
+    known = [KnownNumber(number.value, None) for number in numbers_in(cell.text)]
+    return any(is_supported(number, known) for number in stated)
+
+
+def _has_letters(text: str) -> bool:
+    return any(character.isalpha() for character in text)
+
+
+def elements_with(parts: Sequence[str], elements: Sequence[ElementContent]) -> list[ElementContent]:
+    """The elements that hold the normalised parts of a quote, which can run over several."""
     texts = [(element, normalised(element_text(element))) for element in elements]
-    whole = [element for element, text in texts if quote in text]
-    return whole or [element for element, text in texts if text and text in quote]
+    found: list[ElementContent] = []
+    for part in parts:
+        whole = [element for element, text in texts if part in text]
+        found += whole or [element for element, text in texts if text and text in part]
+    return list({id(element): element for element in found}.values())
 
 
-def normalised(text: str) -> str:
-    """Only letters and digits, because line breaks, dashes and quotation marks vary in copies."""
-    return _IGNORED.sub("", unicodedata.normalize("NFKC", text).casefold())
-
-
-def require_quote(quote: str | None, text: str) -> str:
-    wanted = normalised(quote or "")
-    if not wanted:
+def require_quote(quote: str | None, text: str) -> list[str]:
+    """The normalised parts of a quote. Parts joined by an ellipsis must each be in the source."""
+    parts = [part for item in _ELLIPSIS.split(quote or "") if (part := normalised(item))]
+    if not parts:
         raise CitationError("this source needs an exact quote")
-    if wanted not in normalised(text):
+    source = normalised(text)
+    if any(part not in source for part in parts):
         raise CitationError(f'the quote "{quote}" is not in this source')
-    return wanted
+    return parts

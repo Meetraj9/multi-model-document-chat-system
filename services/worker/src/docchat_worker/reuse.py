@@ -131,6 +131,7 @@ class PageReuse:
                     ocr_confidence=page.ocr_confidence,
                     source_dpi=page.source_dpi,
                     rotation=page.rotation,
+                    turned=page.turned,
                     text_coverage=page.text_coverage,
                     unread=[Region.model_validate(region) for region in page.unread],
                 )

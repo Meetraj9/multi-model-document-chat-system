@@ -13,6 +13,7 @@ class IssueKind(StrEnum):
     LOW_OCR_CONFIDENCE = "low_ocr_confidence"
     LOW_RESOLUTION = "low_resolution"
     ROTATED_PAGE = "rotated_page"
+    TURNED_PAGE = "turned_page"
     EMPTY_TABLE = "empty_table"
     SIDEWAYS_TABLE = "sideways_table"
     MERGED_CELLS = "merged_cells"
@@ -22,6 +23,8 @@ class IssueKind(StrEnum):
     AMBIGUOUS_NUMBERS = "ambiguous_numbers"
     UNCERTAIN_JOIN = "uncertain_join"
     FIGURE_NOT_READ = "figure_not_read"
+    READ_BY_MODEL = "read_by_model"
+    DETAILS_NOT_READ = "details_not_read"
 
 
 class Severity(StrEnum):

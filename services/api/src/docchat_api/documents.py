@@ -7,6 +7,7 @@ from typing import BinaryIO
 from uuid import UUID, uuid4
 
 from docchat_core.content import ElementContent
+from docchat_core.database import lock_owner
 from docchat_core.documents import (
     Document,
     DocumentIssue,
@@ -25,6 +26,7 @@ from docchat_core.tables import TableValue, read_table
 from sqlalchemy import delete, exists, func, select, update
 from taskiq.exceptions import SendTaskError
 
+from docchat_api.limits import LimitReachedError, check_documents
 from docchat_api.resources import Resources
 
 logger = logging.getLogger(__name__)
@@ -55,6 +57,9 @@ async def create_document(
     size_bytes: int,
     body: BinaryIO,
 ) -> Document:
+    # Checked before the file is stored too, so that a refused upload costs little.
+    async with resources.sessions() as session:
+        await check_documents(session, resources.settings, owner_id)
     sha256 = await asyncio.to_thread(hash_file, body)
     document_id = uuid4()
     document = Document(
@@ -66,8 +71,14 @@ async def create_document(
         sha256=sha256,
     )
     await resources.storage.upload(document.original_key, body, media_type)
-    async with resources.sessions.begin() as session:
-        session.add(document)
+    try:
+        async with resources.sessions.begin() as session:
+            await lock_owner(session, owner_id)
+            await check_documents(session, resources.settings, owner_id)
+            session.add(document)
+    except LimitReachedError:
+        await resources.storage.delete_folder(document_prefix(document_id))
+        raise
 
     await _enqueue(resources, document_id)
     return document

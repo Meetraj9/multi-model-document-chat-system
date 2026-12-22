@@ -1,3 +1,5 @@
+"""Limits of the model provider's account, shared by every service and replica that calls it."""
+
 import asyncio
 import time
 from typing import Any

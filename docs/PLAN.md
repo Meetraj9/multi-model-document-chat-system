@@ -12,7 +12,7 @@ Phases 1 to 6 form the **baseline**: upload a document, ask a question, get a ve
 | 4 | Retrieval | A question finds the right passages and tables | Done |
 | 5 | Cited answers | Streaming, verified answers across documents, or a refusal | Done |
 | 6 | Evaluation | Automated pass/fail report. **Baseline complete** | Done |
-| 7 | Backend additions | Guardrail, charts, limits, better handling of poor scans and figures | |
+| 7 | Backend additions | Guardrail, charts, limits, better handling of poor scans and figures | Done |
 | 8 | MCP and sign-in | Tools behind MCP, with Keycloak OAuth and roles | |
 | 9 | Frontend | Document library and split-screen chat | |
 | 10 | Scale and hosting | Measured scaling behaviour and a deployment | |

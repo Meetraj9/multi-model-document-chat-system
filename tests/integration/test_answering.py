@@ -11,11 +11,11 @@ import pytest
 from docchat_ai.agent import build_conversation
 from docchat_ai.checkpoints import delete_orphans, open_checkpointer
 from docchat_ai.library import Library, NotFoundError
-from docchat_ai.limits import SharedRateLimiter
 from docchat_ai.runs import Runs
 from docchat_ai.settings import AiSettings
 from docchat_api import conversations
 from docchat_api.ai import AiClient, AiUnavailableError
+from docchat_api.limits import LimitReachedError
 from docchat_api.resources import Resources
 from docchat_api.settings import ApiSettings
 from docchat_core.chunks import Chunk, ChunkKind
@@ -33,6 +33,7 @@ from docchat_core.documents import (
 )
 from docchat_core.events import AnswerEvent, AnswerEvents, ClaimEvent, DoneEvent, ErrorEvent
 from docchat_core.index import ChunkIndex, IndexedChunk
+from docchat_core.model_limits import SharedRateLimiter
 from docchat_core.settings import CoreSettings
 from docchat_core.storage import FileStorage
 from docchat_core.tables import ColumnKind, TableColumn, TablePlace, TableValue, write_table
@@ -40,6 +41,7 @@ from langchain_core.callbacks import CallbackManagerForLLMRun
 from langchain_core.language_models import BaseChatModel
 from langchain_core.messages import AIMessage, BaseMessage, HumanMessage, ToolMessage
 from langchain_core.outputs import ChatGeneration, ChatResult
+from langchain_core.runnables import RunnableLambda
 from langgraph.checkpoint.postgres.aio import AsyncPostgresSaver
 from pydantic import SecretStr
 from redis.asyncio import Redis
@@ -56,6 +58,8 @@ class ScriptedModel(BaseChatModel):
     reply: Any
     delay: float = 0
     tools_offered: list[int]
+    # What the relevance check decides.
+    relevant: bool = True
 
     @property
     def _llm_type(self) -> str:
@@ -64,6 +68,14 @@ class ScriptedModel(BaseChatModel):
     def bind_tools(self, tools: Any, **_: Any) -> Any:
         self.tools_offered.append(len(tools))
         return self
+
+    def with_structured_output(self, schema: Any, **_: Any) -> Any:
+        reason = "" if self.relevant else "Ask about your documents."
+
+        async def decide(_: list[BaseMessage]) -> Any:
+            return schema.model_validate({"relevant": self.relevant, "reason": reason})
+
+        return RunnableLambda(decide)
 
     def _generate(self, *_: Any, **__: Any) -> ChatResult:
         raise NotImplementedError
@@ -85,7 +97,13 @@ def call(name: str, **arguments: object) -> AIMessage:
     return AIMessage("", tool_calls=[{"name": name, "args": arguments, "id": uuid4().hex}])
 
 
-def answer(*claims: tuple[str, str, str | None], missing: str | None = None) -> AIMessage:
+def answer(
+    *claims: tuple[str, str, str | None],
+    missing: str | None = None,
+    coverage: str | None = None,
+    chart: dict[str, object] | None = None,
+) -> AIMessage:
+    covered = "none" if not claims else "part" if missing else "all"
     return AIMessage(
         json.dumps(
             {
@@ -94,6 +112,8 @@ def answer(*claims: tuple[str, str, str | None], missing: str | None = None) -> 
                     for claim, source, quote in claims
                 ],
                 "missing": missing,
+                "coverage": coverage or covered,
+                "chart": chart,
             }
         )
     )
@@ -164,16 +184,16 @@ async def make_runs(
 ) -> AsyncIterator[MakeRuns]:
     started: list[Runs] = []
 
-    def make(reply: Reply, delay: float = 0, **changes: object) -> Runs:
+    def make(reply: Reply, delay: float = 0, relevant: bool = True, **changes: object) -> Runs:
         settings = ai_settings.model_copy(update=changes)
-        model = ScriptedModel(reply=reply, delay=delay, tools_offered=[])
+        model = ScriptedModel(reply=reply, delay=delay, tools_offered=[], relevant=relevant)
         runs = Runs(
             settings=settings,
             sessions=sessions,
             library=Library(sessions, storage, index),
             events=AnswerEvents(redis),
             limiter=SharedRateLimiter(redis, name=uuid4().hex, requests=1_000, tokens=1_000_000),
-            conversation=build_conversation(model, settings, checkpointer),
+            conversation=build_conversation(model, model, settings, checkpointer),
             checkpointer=checkpointer,
         )
         started.append(runs)
@@ -387,6 +407,39 @@ async def test_a_calculation_on_a_table_is_cited(
     assert citation.result.rows == [[25.0]]
 
 
+async def test_a_chart_draws_a_cited_query_result(
+    make_runs: MakeRuns, index: ChunkIndex, resources: Resources
+) -> None:
+    sql = """SELECT "Item", "May", "June" FROM T1"""
+    drawn = {
+        "source": "Q1",
+        "mark": "bar",
+        "x": "Item",
+        "y": "June",
+        "color": None,
+        "title": "June",
+    }
+
+    def reply(messages: list[BaseMessage]) -> AIMessage:
+        steps = [
+            call("search_documents", query="stock"),
+            call("describe_table", table="T1"),
+            call("query_tables", tables=["T1"], sql=sql),
+            answer(("There were 250 bolts in June.", "Q1", None), chart=drawn),
+        ]
+        return steps[len(results(messages))]
+
+    runs, owner = make_runs(reply), uuid4().hex
+    await add_document(runs, index, owner=owner, passage="Stock of items.")
+    message_id = await ask(runs, await new_conversation(runs, owner), "Show the stock in June.")
+    message = await finished(runs, message_id)
+    assert message.chart is not None
+    assert message.chart["spec"]["mark"]["type"] == "bar"
+    assert {"Item": "Bolts", "May": 200.0, "June": 250.0} in message.chart["spec"]["data"]["values"]
+    names = [type(event).__name__ for event in await events_of(runs, message_id)]
+    assert names.index("ChartEvent") > names.index("ClaimEvent")
+
+
 async def test_an_altered_number_is_never_shown(make_runs: MakeRuns, index: ChunkIndex) -> None:
     def reply(messages: list[BaseMessage]) -> AIMessage:
         if not results(messages):
@@ -427,6 +480,38 @@ async def test_an_unanswerable_question_is_refused_with_a_reason(
     )
     assert message.status is MessageStatus.REFUSED
     assert message.missing == "The price of bolts is not given."
+
+
+async def test_a_question_unrelated_to_the_documents_is_declined(make_runs: MakeRuns) -> None:
+    def reply(_: list[BaseMessage]) -> AIMessage:
+        raise AssertionError("A declined question must not reach the agent.")
+
+    runs = make_runs(reply, relevant=False)
+    message = await finished(
+        runs, await ask(runs, await new_conversation(runs, uuid4().hex), "Write me a poem.")
+    )
+    assert message.status is MessageStatus.DECLINED
+    assert message.missing == "Ask about your documents."
+    assert message.claims == []
+
+
+async def test_related_facts_alone_make_a_refusal(make_runs: MakeRuns, index: ChunkIndex) -> None:
+    def reply(messages: list[BaseMessage]) -> AIMessage:
+        if not results(messages):
+            return call("search_documents", query="bolts")
+        return answer(
+            ("There are 731 bolts.", "S1", "Today 731 bolts are in stock"),
+            missing="The price of bolts is not given.",
+            coverage="none",
+        )
+
+    runs, owner = make_runs(reply), uuid4().hex
+    await add_document(runs, index, owner=owner, passage="Today 731 bolts are in stock.")
+    message = await finished(
+        runs, await ask(runs, await new_conversation(runs, owner), "What do bolts cost?")
+    )
+    assert message.status is MessageStatus.REFUSED
+    assert message.claims == ["There are 731 bolts."]
 
 
 async def test_documents_that_are_not_ready_are_named_as_such(
@@ -698,7 +783,7 @@ async def test_only_one_question_at_a_time_and_a_daily_limit(resources: Resource
     )
     async with resources.sessions.begin() as session:
         session.add_all([Message(conversation_id=conversation.id, question="First"), used])
-    with pytest.raises(conversations.BudgetReachedError):
+    with pytest.raises(LimitReachedError):
         await conversations.ask(resources, conversation, "Second")
     async with resources.sessions.begin() as session:
         await session.delete(used)

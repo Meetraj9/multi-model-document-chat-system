@@ -4,11 +4,12 @@ import math
 import re
 from collections import Counter
 from collections.abc import Iterable, Iterator
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from importlib.metadata import version
 from io import BytesIO
 from itertools import groupby
 from pathlib import Path
+from tempfile import TemporaryDirectory
 
 import pypdfium2 as pdfium
 import pypdfium2.raw as pdfium_raw
@@ -45,7 +46,7 @@ from docchat_worker.unread import find_unread_text
 logger = logging.getLogger(__name__)
 
 # Raise this when a change here alters stored pages, so that older results are not reused.
-_REVISION = 1
+_REVISION = 3
 
 _INK_CONTRAST = 32
 _LONG_PAGE_EDGE_INCHES = 11
@@ -79,6 +80,7 @@ class ParsedPage:
     source_dpi: float | None = None
     text_coverage: float | None = None
     rotation: int = 0
+    turned: int = 0
     unread: list[Region] = field(default_factory=list)
 
 
@@ -161,7 +163,47 @@ class PageParser:
                 # One bad page can fail the whole batch, so retry the rest separately.
                 for number in sorted(missing):
                     pages += self._convert(path, [number], previews)
+        pages = [
+            self._upright(path, media_type, page, previews[page.number])
+            if page.rotation and page.number in previews
+            else page
+            for page in pages
+        ]
         return sorted(pages, key=lambda page: page.number)
+
+    def _upright(
+        self, path: Path, media_type: MediaType, page: ParsedPage, preview: PagePreview
+    ) -> ParsedPage:
+        """Reads a turned page again upright, because its text order and tables come out wrong."""
+        with TemporaryDirectory() as folder:
+            if media_type is MediaType.PDF:
+                single = Path(folder) / "page.pdf"
+                with pdfium.PdfDocument(path) as pdf:
+                    copy = pdfium.PdfDocument.new()
+                    copy.import_pages(pdf, [page.number - 1])
+                    # Keeps the digital text, which an image of the page would lose.
+                    copy[0].set_rotation((copy[0].get_rotation() + page.rotation) % 360)
+                    copy.save(single)
+                    copy.close()
+                upright = self._preview_pdf(single, [1])
+            else:
+                single = Path(folder) / "page.png"
+                # The rotation is clockwise, and Pillow turns counterclockwise.
+                preview.image.rotate(-page.rotation, expand=True).save(single)
+                upright = self._preview_image(single, [1])
+            parsed = self._convert(single, [1], upright)
+        if not parsed:
+            logger.warning(
+                "Page %d could not be read upright, so it is kept as it was", page.number
+            )
+            return page
+        return replace(
+            parsed[0],
+            number=page.number,
+            content_key=page.content_key,
+            source_dpi=page.source_dpi,
+            turned=page.rotation,
+        )
 
     def _convert(
         self, path: Path, run: list[int] | None, previews: dict[int, PagePreview]

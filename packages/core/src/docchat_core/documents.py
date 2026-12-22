@@ -126,6 +126,8 @@ class Page(Base):
     text_coverage: Mapped[float | None]
     # Degrees by which the text on the page is turned from upright.
     rotation: Mapped[int] = mapped_column(default=0, server_default="0")
+    # Degrees by which the page was turned clockwise to make it upright before it was read.
+    turned: Mapped[int] = mapped_column(default=0, server_default="0")
     unread: Mapped[list[dict[str, Any]]] = mapped_column(JSONB, default=list)
     reused: Mapped[bool] = mapped_column(default=False, server_default=false())
     duration_ms: Mapped[int | None]
@@ -162,6 +164,8 @@ class Element(Base):
     right: Mapped[float]
     bottom: Mapped[float]
     table: Mapped[dict[str, Any] | None] = mapped_column(JSONB)
+    read_by_model: Mapped[bool] = mapped_column(default=False, server_default=false())
+    approximate: Mapped[bool] = mapped_column(default=False, server_default=false())
 
     @property
     def content(self) -> ElementContent:
@@ -171,6 +175,8 @@ class Element(Base):
             text=self.text,
             region=Region(left=self.left, top=self.top, right=self.right, bottom=self.bottom),
             table=TableGrid.model_validate(self.table) if self.table else None,
+            read_by_model=self.read_by_model,
+            approximate=self.approximate,
         )
 
 
@@ -206,6 +212,20 @@ class DocumentIssue(Base):
     message: Mapped[str] = mapped_column(Text)
     page: Mapped[int | None]
     region: Mapped[dict[str, Any] | None] = mapped_column(JSONB)
+
+
+class DocumentDetail(Base):
+    """A fact that identifies a document, such as its title or date, as printed on a page."""
+
+    __tablename__ = "document_details"
+
+    document_id: Mapped[UUID] = mapped_column(
+        ForeignKey("documents.id", ondelete="CASCADE"), primary_key=True
+    )
+    position: Mapped[int] = mapped_column(primary_key=True)
+    name: Mapped[str] = mapped_column(Text)
+    value: Mapped[str] = mapped_column(Text)
+    page: Mapped[int]
 
 
 def document_prefix(document_id: UUID) -> str:

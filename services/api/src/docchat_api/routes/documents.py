@@ -11,8 +11,9 @@ from fastapi.sse import EventSourceResponse, ServerSentEvent
 
 from docchat_api import documents, progress
 from docchat_api.dependencies import CurrentUser, OwnedDocument, ResourcesDep
-from docchat_api.errors import api_error
+from docchat_api.errors import api_error, limit_error
 from docchat_api.file_types import SIGNATURE_BYTES, detect_media_type
+from docchat_api.limits import LimitReachedError
 from docchat_api.schemas import (
     DocumentPage,
     DocumentResponse,
@@ -46,6 +47,7 @@ def page_not_found() -> HTTPException:
     responses={
         status.HTTP_413_CONTENT_TOO_LARGE: {"description": "The upload is too large"},
         status.HTTP_415_UNSUPPORTED_MEDIA_TYPE: {"model": ErrorResponse},
+        status.HTTP_429_TOO_MANY_REQUESTS: {"model": ErrorResponse},
         status.HTTP_503_SERVICE_UNAVAILABLE: {"model": ErrorResponse},
     },
 )
@@ -71,6 +73,8 @@ async def upload_document(
             size_bytes=file.size or 0,
             body=file.file,
         )
+    except LimitReachedError as error:
+        raise limit_error(status.HTTP_429_TOO_MANY_REQUESTS, error) from error
     except StorageError as error:
         logger.exception("Could not store an upload")
         raise api_error(

@@ -11,17 +11,21 @@ from docchat_core.database import create_engine, create_session_factory
 from docchat_core.embedding import EmbeddingClient
 from docchat_core.events import IngestionEvents
 from docchat_core.index import ChunkIndex
+from docchat_core.model_limits import SharedRateLimiter
 from docchat_core.queue import TaskName, create_broker
 from docchat_core.storage import FileStorage
 from docchat_core.tracing import configure_tracing, trace
+from langchain_openai import ChatOpenAI
 from redis.asyncio import Redis
 from taskiq import Context, TaskiqDepends, TaskiqEvents, TaskiqState
 
+from docchat_worker.details import DetailsReader
 from docchat_worker.indexing import DocumentIndexer
 from docchat_worker.ingestion import Ingestion
 from docchat_worker.parsing import PageParser
 from docchat_worker.reuse import PageReuse
 from docchat_worker.settings import WorkerSettings
+from docchat_worker.vision import VisionReader
 
 logger = logging.getLogger(__name__)
 
@@ -45,6 +49,29 @@ async def _maintain(ingestion: Ingestion) -> None:
         await asyncio.sleep(settings.sweep_interval.total_seconds())
 
 
+def _model(redis: Redis) -> tuple[ChatOpenAI, SharedRateLimiter] | None:
+    if settings.openai_api_key is None:
+        logger.warning("No model key is set, so figures, poor scans and details are not read")
+        return None
+    limiter = SharedRateLimiter(
+        redis,
+        name=settings.model_name,
+        requests=settings.model_requests_per_minute,
+        tokens=settings.model_tokens_per_minute,
+    )
+    model = ChatOpenAI(
+        model=settings.model_name,
+        api_key=settings.openai_api_key,
+        timeout=settings.model_timeout_seconds,
+        max_retries=settings.model_max_retries,
+        reasoning_effort=settings.model_reasoning_effort,
+        rate_limiter=limiter,
+        use_responses_api=True,
+        store=False,
+    )
+    return model, limiter
+
+
 @broker.on_event(TaskiqEvents.WORKER_STARTUP)
 async def startup(state: TaskiqState) -> None:
     await asyncio.to_thread(configure_tracing, settings)
@@ -56,6 +83,7 @@ async def startup(state: TaskiqState) -> None:
     # PDFium is not thread-safe, so all file work runs on a single thread.
     state.executor = ThreadPoolExecutor(max_workers=1)
     sessions = create_session_factory(state.engine)
+    model = _model(state.redis)
     state.ingestion = Ingestion(
         settings=settings,
         sessions=sessions,
@@ -67,6 +95,8 @@ async def startup(state: TaskiqState) -> None:
         reuse=PageReuse(sessions, state.storage),
         indexer=DocumentIndexer(settings, sessions, state.storage, state.embedder, state.index),
         index=state.index,
+        vision=VisionReader(*model, settings) if model else None,
+        details=DetailsReader(*model, settings) if model else None,
     )
     await asyncio.get_running_loop().run_in_executor(
         state.executor, state.ingestion.parser.load_models

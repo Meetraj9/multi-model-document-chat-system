@@ -1,18 +1,28 @@
 from uuid import UUID, uuid4
 
 import pytest
+from docchat_ai.charts import ChartRules
 from docchat_ai.evidence import Evidence, QuerySource, TableSource
-from docchat_ai.library import LocatedPassage, PageContent, TableContent
+from docchat_ai.library import (
+    DetailSummary,
+    DocumentSummary,
+    LocatedPassage,
+    PageContent,
+    TableContent,
+)
 from docchat_ai.schemas import ProposedAnswer, ProposedCitation, ProposedClaim
 from docchat_ai.sql import QueryLimits, read_parts, run_query
 from docchat_ai.verification import CheckedAnswer, check_answer
 from docchat_core.chunks import ChunkKind
-from docchat_core.content import ElementContent, ElementKind, Region
+from docchat_core.content import ElementContent, ElementKind, Region, TableCell, TableGrid
+from docchat_core.conversations import SourceKind
+from docchat_core.documents import DocumentStatus
 from docchat_core.search import FoundPassage
 from docchat_core.tables import ColumnKind, TableColumn, TablePlace, TableValue
 
 DOCUMENT = uuid4()
 QUESTION = "How did output change between 2023 and 2024?"
+RULES = ChartRules("https://example.org/vega-lite.json", max_points=50)
 
 
 def region(top: float) -> Region:
@@ -76,7 +86,12 @@ def table(scale: int | None = 1000, table_id: UUID | None = None) -> TableConten
 def check(evidence: Evidence, text: str, *cited: tuple[str, str | None]) -> CheckedAnswer:
     citations = [ProposedCitation(source=source, quote=quote) for source, quote in cited]
     claims = [ProposedClaim(text=text, citations=citations)]
-    return check_answer(ProposedAnswer(claims=claims, missing=None), evidence, QUESTION)
+    return check_answer(
+        ProposedAnswer(claims=claims, missing=None, coverage="all", chart=None),
+        evidence,
+        QUESTION,
+        RULES,
+    )
 
 
 def query(evidence: Evidence, sql: str) -> str:
@@ -216,13 +231,20 @@ def test_an_amount_from_the_question_still_needs_a_source() -> None:
             )
         ],
         missing=None,
+        coverage="all",
+        chart=None,
     )
-    assert check_answer(answer, evidence, "Did output rise 40%?").problems
+    assert check_answer(answer, evidence, "Did output rise 40%?", RULES).problems
 
 
 def test_a_number_that_nobody_returned_is_not_shown_as_missing() -> None:
-    answer = ProposedAnswer(claims=[], missing="Output in 2024, which was probably 900 tonnes.")
-    checked = check_answer(answer, Evidence(), QUESTION)
+    answer = ProposedAnswer(
+        claims=[],
+        missing="Output in 2024, which was probably 900 tonnes.",
+        coverage="none",
+        chart=None,
+    )
+    checked = check_answer(answer, Evidence(), QUESTION, RULES)
     assert checked.missing is None
     assert checked.problems
 
@@ -231,3 +253,79 @@ def test_repeated_column_names_stay_usable() -> None:
     content = table()
     content.columns[2].name = "2023"
     assert TableSource(content).column_names == ["Metal", "2023", "2023 (2)"]
+
+
+def grid_page(table_id: UUID) -> PageContent:
+    rows = [
+        ("", "Smokers %", "Others %"),
+        ("Want excitement", "70", "64"),
+        ("Want calm", "64", "70"),
+    ]
+    cells = [
+        TableCell(
+            row=row,
+            column=column,
+            row_span=1,
+            column_span=1,
+            text=text,
+            is_column_header=row == 0,
+            is_row_header=column == 0 and row > 0,
+            region=Region(left=column / 3, top=row / 10, right=(column + 1) / 3, bottom=0.1),
+        )
+        for row, texts in enumerate(rows)
+        for column, text in enumerate(texts)
+    ]
+    element = ElementContent(
+        kind=ElementKind.TABLE,
+        text="",
+        region=region(0.5),
+        table=TableGrid(row_count=3, column_count=3, cells=cells),
+    )
+    summary = table(table_id=table_id)
+    return PageContent(
+        document_id=DOCUMENT,
+        filename="report.pdf",
+        page=5,
+        elements=[element],
+        tables=[summary],
+    )
+
+
+def test_a_quote_from_a_table_is_cited_as_the_cells_of_its_numbers() -> None:
+    evidence, table_id = Evidence(), uuid4()
+    source = evidence.add_page(grid_page(table_id))
+    checked = check(
+        evidence, "64% of others want excitement.", (source, "Want excitement | 70 | 64")
+    )
+    (citation,) = checked.claims[0].citations
+    assert citation.kind is SourceKind.TABLE
+    assert citation.table_id == table_id
+    # Only the cell in the quoted row, so the reader sees that 64 is in the column of others.
+    assert [place.region.left for place in citation.places] == [2 / 3]
+
+
+def test_a_number_from_the_opening_or_details_of_a_document_needs_its_page() -> None:
+    evidence = Evidence()
+    source = evidence.add_document(
+        DocumentSummary(
+            id=DOCUMENT,
+            filename="report.pdf",
+            status=DocumentStatus.COMPLETED,
+            page_count=12,
+            opening="Demand was 323 units.",
+            details=[DetailSummary(name="period", value="2025", page=1)],
+        )
+    )
+    assert check(evidence, "Demand was 323 units.", (source, None)).problems
+    assert check(evidence, "The report covers 2025.", (source, None)).problems
+    assert not check(evidence, "The report has 12 pages.", (source, None)).problems
+
+
+def test_parts_of_a_quote_joined_by_an_ellipsis_must_each_be_in_the_source() -> None:
+    evidence = Evidence()
+    source = evidence.add_passage(passage("Output rose by 19 percent.", "Steel led the rise."))
+    joined = "Output rose by 19 percent … Steel led"
+    checked = check(evidence, "Output rose 19%, led by steel.", (source, joined))
+    assert not checked.problems
+    assert len(checked.claims[0].citations[0].places) == 2
+    assert check(evidence, "Output rose 19%.", (source, "Output rose ... copper led")).problems

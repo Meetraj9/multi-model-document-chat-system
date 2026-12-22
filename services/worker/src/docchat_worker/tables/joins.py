@@ -14,6 +14,7 @@ class PlacedTable:
     page: int
     region: Region
     table: CleanTable
+    read_by_model: bool
     # The page's other elements, without running headers and footers.
     before: list[ElementContent]
     after: list[ElementContent]
@@ -40,6 +41,7 @@ def place_table(
         page=page,
         region=region,
         table=table,
+        read_by_model=element.read_by_model,
         before=[other for other in others if other.region.bottom <= region.top + _TOLERANCE],
         after=[other for other in others if other.region.top >= region.bottom - _TOLERANCE],
     )

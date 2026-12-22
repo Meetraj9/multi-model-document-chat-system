@@ -79,7 +79,7 @@ def split_document(pages: Sequence[PageContent], tables: Sequence[TableContent])
         captions = _figure_captions(elements)
         for index, element in enumerate(elements):
             path = tuple(headings[level] for level in sorted(headings))
-            text = element.text.strip()
+            text = (element.note + element.text).strip()
             part = parts.get((page.number, element.region.model_dump_json()))
             if element.kind is ElementKind.TABLE and part:
                 passages += _table_passages(*part, path)

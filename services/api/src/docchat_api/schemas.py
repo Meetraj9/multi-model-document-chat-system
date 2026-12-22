@@ -4,7 +4,7 @@ from uuid import UUID
 
 from docchat_core.chunks import ChunkKind
 from docchat_core.content import ElementContent, Region
-from docchat_core.conversations import Claim, MessageStatus, Usage
+from docchat_core.conversations import Chart, Claim, MessageStatus, Usage
 from docchat_core.documents import DocumentStatus, MediaType, PageMethod, PageStatus
 from docchat_core.issues import IssueKind, Severity
 from docchat_core.search import FoundPassage
@@ -15,6 +15,8 @@ from pydantic import BaseModel, ConfigDict, Field, StringConstraints
 class ErrorDetail(BaseModel):
     code: str
     message: str
+    # When a limit that was reached frees up again.
+    resets_at: datetime | None = None
 
 
 class DocumentResponse(BaseModel):
@@ -133,6 +135,7 @@ class MessageResponse(BaseModel):
     question: str
     status: MessageStatus
     claims: list[Claim]
+    chart: Chart | None
     # What the documents do not say.
     missing: str | None
     # Statements that were left out because they could not be verified.

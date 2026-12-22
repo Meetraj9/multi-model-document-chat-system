@@ -27,7 +27,9 @@ def page(**values: Any) -> Page:
 
 
 def element(kind: ElementKind = ElementKind.TEXT) -> Element:
-    return Element(kind=kind, text="", **REGION.model_dump())
+    return Element(
+        kind=kind, text="", read_by_model=False, approximate=False, **REGION.model_dump()
+    )
 
 
 def found(page: Page, *elements: Element) -> list[tuple[IssueKind, Severity]]:

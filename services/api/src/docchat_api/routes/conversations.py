@@ -3,14 +3,15 @@ from collections.abc import AsyncIterator, Sequence
 from typing import Annotated, Any
 from uuid import UUID
 
-from docchat_core.conversations import Claim, Conversation, Message
+from docchat_core.conversations import Chart, Claim, Conversation, Message
 from fastapi import APIRouter, Depends, Header, Query, status
 from fastapi.sse import EventSourceResponse, ServerSentEvent
 
 from docchat_api import conversations
 from docchat_api.ai import AiUnavailableError
 from docchat_api.dependencies import CurrentUser, ResourcesDep
-from docchat_api.errors import api_error
+from docchat_api.errors import api_error, limit_error
+from docchat_api.limits import LimitReachedError
 from docchat_api.schemas import (
     ConversationPage,
     ConversationResponse,
@@ -115,12 +116,8 @@ async def ask(
             "already_answering",
             "The previous question is still being answered. Wait for it or cancel it.",
         ) from error
-    except conversations.BudgetReachedError as error:
-        raise api_error(
-            status.HTTP_429_TOO_MANY_REQUESTS,
-            "daily_limit_reached",
-            "You have reached the limit for the last 24 hours. Try again later.",
-        ) from error
+    except LimitReachedError as error:
+        raise limit_error(status.HTTP_429_TOO_MANY_REQUESTS, error) from error
     except AiUnavailableError as error:
         logger.exception("Could not start answering")
         raise api_error(
@@ -177,6 +174,7 @@ def _response(message: Message, claims: Sequence[Claim]) -> MessageResponse:
         question=message.question,
         status=message.status,
         claims=list(claims),
+        chart=Chart.model_validate(message.chart) if message.chart else None,
         missing=message.missing,
         removed_claims=message.removed_claims,
         error_code=message.error_code,

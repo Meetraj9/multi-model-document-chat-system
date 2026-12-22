@@ -51,3 +51,11 @@ def test_a_refusal_must_match_what_the_documents_hold() -> None:
     assert not check(question(False), "partly_answered", "Sales rose.", []).refusal
     assert not check(question(True), "refused", "", []).refusal
     assert not check(question(True), "failed", "", []).refusal
+
+
+def test_only_unrelated_questions_may_be_declined() -> None:
+    unrelated = question(False).model_copy(update={"related": False})
+    assert check(unrelated, "declined", "", []).passed
+    assert not check(unrelated, "refused", "", []).passed
+    assert not check(question(False), "declined", "", []).passed
+    assert not check(question(True), "declined", "", []).passed
