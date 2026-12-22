@@ -1,4 +1,4 @@
-# One address for the application and its sign-in pages, so one tunnel or certificate serves both.
+# One address for the application and its sign-in pages, so one certificate serves both.
 :80 {
 	@identity path /realms/* /resources/*
 	handle @identity {

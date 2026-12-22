@@ -456,7 +456,7 @@ Next.js 16 (App Router) with shadcn/ui on Base UI, TanStack Query for server sta
 - Sign-out is a POST that removes the session and ends the Keycloak session.
 - Libraries checked: `openid-client` 6 is maintained and certified; Auth.js v5 was still beta, and would have put tokens in an encrypted cookie that grows with each token.
 
-**One address.** Caddy (`site`) serves the application and Keycloak's `/realms` and `/resources` paths at `SITE_URL`, so tokens name one issuer for the browser, the API and the MCP server, and one tunnel or certificate covers both. Keycloak reaches services inside Docker by its internal name (`KC_HOSTNAME_BACKCHANNEL_DYNAMIC`), and its admin console is published only on this machine. Changing `SITE_URL` changes the redirect addresses in the realm, so the realm must be imported again.
+**One address.** Caddy (`site`) serves the application and Keycloak's `/realms` and `/resources` paths at `SITE_URL`, so tokens name one issuer for the browser, the API and the MCP server, and one certificate covers both. Keycloak reaches services inside Docker by its internal name (`KC_HOSTNAME_BACKCHANNEL_DYNAMIC`), and its admin console is published only on this machine. Changing `SITE_URL` changes the redirect addresses in the realm, so the realm must be imported again.
 
 **Types from the API.** The API's OpenAPI schema is committed as `web/openapi.json`, and `openapi-typescript` generates `web/lib/api/schema.d.ts` from it. FastAPI does not describe what an SSE stream sends, so the API adds a schema for each stream: a list of event names, each with the model its data holds. The web app maps those names to handlers, and a missing name fails the type check. A test fails when the committed schema differs from the API's.
 

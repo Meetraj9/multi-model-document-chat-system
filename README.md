@@ -18,7 +18,7 @@ docker compose up --build
 
 Answers use an OpenAI model: each question, and the text and table rows found for it, are sent to OpenAI. The worker also sends the text of each document's first pages, to read its details. Figures, poorly scanned text and doubtful tables are listed as issues, and crops of them are sent only when you ask for them to be read; the cost is shown before you confirm and recorded after. Everything else runs on your machine. The rate limits in `.env` are low by default; raise them to those of your account. On a machine with more cores, raise `PARSER_PROCESSES` in `.env`, with 2 GB of `WORKER_MEMORY` for each.
 
-Open http://localhost:58000 and sign in. Accounts are created in Keycloak's admin console (Users, then Add user, then Credentials). To reach the application from another device, point a tunnel or proxy at port 58000, set `SITE_URL` to its address and import the realm again (see section 14 of the architecture).
+Open http://localhost:58000 and sign in. Accounts are created in Keycloak's admin console (Users, then Add user, then Credentials).
 
 The API is at http://localhost:8000, with its documentation at `/docs`. MLflow shows how each answer was made at http://localhost:55000.
 
