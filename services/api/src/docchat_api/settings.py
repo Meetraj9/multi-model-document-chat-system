@@ -6,3 +6,8 @@ class ApiSettings(CoreSettings):
     max_upload_bytes: int = 50 * 1024 * 1024
     readiness_timeout_seconds: float = 3
     event_poll_seconds: float = 10
+
+    ai_url: str
+    ai_timeout_seconds: float = 10
+    # Input and output tokens of one user's questions within 24 hours.
+    daily_tokens_per_user: int = 2_000_000

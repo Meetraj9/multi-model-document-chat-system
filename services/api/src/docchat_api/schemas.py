@@ -4,6 +4,7 @@ from uuid import UUID
 
 from docchat_core.chunks import ChunkKind
 from docchat_core.content import ElementContent, Region
+from docchat_core.conversations import Claim, MessageStatus, Usage
 from docchat_core.documents import DocumentStatus, MediaType, PageMethod, PageStatus
 from docchat_core.issues import IssueKind, Severity
 from docchat_core.search import FoundPassage
@@ -102,3 +103,42 @@ class SearchRequest(BaseModel):
 
 class SearchResponse(BaseModel):
     passages: list[FoundPassage]
+
+
+class ConversationResponse(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
+    id: UUID
+    title: str
+    created_at: datetime
+    updated_at: datetime
+
+
+class ConversationPage(BaseModel):
+    items: list[ConversationResponse]
+    total: int
+
+
+class QuestionRequest(BaseModel):
+    question: Annotated[
+        str, StringConstraints(strip_whitespace=True, min_length=1, max_length=4_000)
+    ]
+
+
+class MessageResponse(BaseModel):
+    """A question and its answer."""
+
+    id: UUID
+    conversation_id: UUID
+    question: str
+    status: MessageStatus
+    claims: list[Claim]
+    # What the documents do not say.
+    missing: str | None
+    # Statements that were left out because they could not be verified.
+    removed_claims: int
+    error_code: str | None
+    error_message: str | None
+    model: str | None
+    usage: Usage
+    created_at: datetime

@@ -1,6 +1,8 @@
 import httpx
 from pydantic import BaseModel, Field
 
+from docchat_core.http import CONNECTION_LIMITS
+
 MAX_TEXTS_PER_REQUEST = 256
 
 
@@ -28,7 +30,9 @@ class TokenCountsResponse(BaseModel):
 
 class EmbeddingClient:
     def __init__(self, base_url: str, timeout_seconds: float) -> None:
-        self._client = httpx.AsyncClient(base_url=base_url, timeout=timeout_seconds)
+        self._client = httpx.AsyncClient(
+            base_url=base_url, timeout=timeout_seconds, limits=CONNECTION_LIMITS
+        )
 
     async def model_info(self) -> ModelInfo:
         return await self._request("GET", "/model", ModelInfo)

@@ -155,7 +155,7 @@ The agent finds the card, then queries the Parquet file by `table_id`. Markdown 
 
 ## 5. Table analysis: SQL through DuckDB
 
-DuckDB runs inside the `mcp` process. It is not a database server and holds nothing between requests: each query loads only the tables it needs, runs, and is discarded. Memory therefore follows the number of queries running at once, not the number of users or stored tables.
+DuckDB runs inside the process that holds the tools: `ai` now, `mcp` from phase 8. It is not a database server and holds nothing between requests: each query loads only the tables it needs, runs, and is discarded. Memory therefore follows the number of queries running at once, not the number of users or stored tables.
 
 Measured with 2,000 generated tables of 8 to 60 rows:
 
@@ -172,6 +172,7 @@ Latency rises once queries outnumber CPU cores, so each replica runs at most 8 a
 - One read-only `SELECT` per call, 128 MB and one thread per query, and our own timeout.
 - File and network access is disabled, and the settings locked, after the user's tables are loaded. In testing, reading a local file, writing a file and re-enabling access were all refused, and an oversized query failed with an error instead of taking more memory.
 - DuckDB's limit does not cover every allocation, so the container also has a memory limit.
+- Numbers typed into a statement are read from its parsed form and need a source like any other number (section 8). This also lets the agent calculate with values that are only in prose, without a table.
 
 **Why not pandas.** SQL covers what this product needs: comparisons, growth, ratios, ranking, totals, joins across tables and basic statistics. Pandas needs generated Python, and running that safely needs an isolated sandbox. It is deferred until the eval set shows questions SQL cannot answer.
 
@@ -219,29 +220,58 @@ Latency rises once queries outnumber CPU cores, so each replica runs at most 8 a
 ## 7. Queue, events and files
 
 - **Taskiq with Redis** for jobs: async-native, and Redis is already needed for rate limits and events. Postgres remains the source of truth, and a sweep in the worker requeues anything stuck. This is needed: `taskiq-redis` 1.2 reclaims a dead worker's jobs only after another new job arrives, so on a quiet system they would wait indefinitely.
-- **Redis Streams for SSE.** Events have ids, so a browser reconnecting with `Last-Event-ID` receives what it missed from any API replica.
+- **Redis Streams for SSE.** Events have ids, so a browser reconnecting with `Last-Event-ID` receives what it missed from any API replica. Ingestion and answers use the same mechanism. Events expire after a day; a finished answer is then replayed from Postgres.
+- **HTTP connections** between services are given up after 2 idle seconds. Our servers and httpx both use 5, so a request could be sent on a connection that was just closing. In a test aimed at that moment, 55 of 1,500 requests were lost, and none after the change.
 - **SeaweedFS** (Apache-2.0, self-hosted, free) for uploaded files, page images and table files, through its own HTTP API. A plain folder would be simpler, but API and worker replicas on different machines could not share it, and Postgres would grow large and slow to back up.
 
 ## 8. Agent, citations and guardrails
 
-LangChain `create_agent` on LangGraph, with `AsyncPostgresSaver`, conversation summarisation and a cap on model calls per turn. `ai` holds no conversation in memory, so any replica can serve any chat. One run at a time per conversation.
+LangChain `create_agent` on LangGraph. The API stores a question and hands it to `ai`, which answers in the background and publishes events. One run at a time per conversation, enforced by a unique index.
 
-Tools: list documents, search documents, get page, find tables, query tables, create chart. A question about several documents or periods is split into one search per fact, each limited to the document that holds it (measured in section 6).
+**Two graphs.** An outer graph holds the conversation in Postgres through `AsyncPostgresSaver`; an inner agent is created for each question and discarded. Only questions and verified answers are kept, never the text the tools returned. This keeps later turns small, and a deleted document does not live on in a checkpoint. The cost is that a follow-up question searches again. Older turns are summarised beyond a set size.
+
+**Tools**: list documents, search documents, get page, describe table, query tables. They are plain typed functions, so phase 8 can expose them through MCP. The user id is fixed in code and is not an argument. The model sees short ids (D1, S3, T4, Q2) that are valid for one question, so it cannot name a source it was not given. A question about several documents or periods is split into one search per fact, each limited to the document that holds it (measured in section 6).
+
+A run has a fixed number of model calls, and on the last one the model must answer with what it has.
 
 **Citation verification**
 
-1. The model returns structured claims, each with source ids and, where relevant, a quote or table result.
-2. Code checks that each source was retrieved in this conversation and belongs to the user.
-3. Quotes must appear in the source. Numbers must match a cited cell or a recorded calculation.
-4. A failed claim gets one repair attempt, then is removed. If nothing useful remains, the system refuses.
+1. The model returns structured claims, each with source ids and, for text, an exact quote.
+2. Each source must have been returned by a tool for this question.
+3. Quotes must appear in the source. Every number in a claim must be in a cited source, allowing for rounding and for the scale of the table.
+4. Numbers typed into a query must be in a cited source as well, or the calculation would prove nothing. Small whole numbers and powers of ten are allowed, as constants of a formula.
+5. A failed claim gets one repair attempt, then is removed and logged. If nothing remains, the system refuses.
 
-Claims are streamed **after** each one passes. Streaming raw tokens would show unverified numbers. The cost is a slightly later first line, covered by progress events.
+A citation opens the smallest region that holds the evidence: the quoted element, or the cells a value or calculation came from. An answer that covers only part of a question is marked `partly_answered` and names what is missing. If a document is still being processed, the answer says so instead of calling the information absent.
 
-These checks prove that a source exists and its values match, not that prose was interpreted correctly. An MLflow judge measures that on the eval set.
+Claims are streamed **after** each one passes. Streaming raw tokens would show unverified numbers. The cost is a later first line, covered by progress events.
 
-**Guardrails.** A structured relevance check runs before the agent. Follow-up questions are judged with their conversation. Tools are read-only, which limits the effect of instructions hidden in documents.
+**What the checks do not prove**
 
-**Charts.** The model produces a validated Vega-Lite specification and the browser renders it. It refers to a stored query result instead of retyping values, so the chart matches the cited data. This runs no generated code in the browser and needs no image model, so it works on free tiers.
+- That prose was interpreted correctly, or that a correct number was given the right label: a real value from the wrong year passes if its source is cited. An MLflow judge measures this in phase 6.
+- Scale, where a table does not state one. Then only the digits are compared.
+- Numbers written as words, and scale words in languages other than English.
+
+**Failures.** `ai` updates a heartbeat while it works. If it stops, another replica ends the question with an error after a minute, and the user can ask again. The same heartbeat notices a cancelled question. A failed or cancelled question leaves nothing in the conversation.
+
+**Usage** is stored for each question: calls, tokens, cost and time. The daily token limit reads a separate table, so deleting a conversation does not reset it. Reading documents uses no paid model; the time of each page is stored, and the time of each stage is in its trace.
+
+**Live results** on the 28 questions about several years of reports, GPT-6 Luna, 21 December 2026, last run:
+
+| | Development (15) | Held out (13) |
+|---|---|---|
+| Right values, or a right refusal | 14 | 12 |
+
+- The development miss gives a share of 7% as printed in the report, where the key expects 6.8%.
+- The held-out miss should be a refusal. It is marked partly answered instead: it gives a related total and says the requested figure is not there.
+- Results vary between runs. An earlier run missed a held-out question because values found in prose could not be calculated with. The tool was changed for that reason, so this question is no longer strictly held out.
+- All 28 cost about $0.024. The median answer took 9 to 11 s with ten questions at a time, and longer when the machine was busy.
+
+On 15 questions about other kinds of document, 14 cited the expected page. The other did not name a company, and the answer came from a different document that fits it.
+
+**Guardrails.** From phase 7, a structured relevance check runs before the agent, and follow-up questions are judged with their conversation. Tools are read-only, which limits the effect of instructions hidden in documents.
+
+**Charts.** Added in phase 7. The model produces a validated Vega-Lite specification and the browser renders it. It refers to a stored query result instead of retyping values, so the chart matches the cited data. This runs no generated code in the browser and needs no image model, so it works on free tiers.
 
 ## 9. MCP and authorization
 
@@ -274,13 +304,15 @@ BGE-M3 ranks slightly better, is multilingual, and can also produce its own spar
 
 Workers and everything that searches need embeddings. They call one shared embedding service, so the model is loaded once. It also counts tokens, so only this service knows the model. A text above its limit is refused instead of being cut silently.
 
-**LLM: GPT-6 Luna** ($0.10 in / $0.50 out per 1M tokens), which supports structured outputs, tools, streaming and image input. At an assumed 40K input and 2K output tokens, a question costs about $0.005.
+**LLM: GPT-6 Luna** ($0.10 in / $0.50 out per 1M tokens), which supports structured outputs, tools, streaming and image input. Measured on the questions in section 8, one costs about $0.001, because most input is repeated between calls and billed at the cached price of $0.01.
 
-The model name comes from settings and all calls pass through the shared rate limiter, with token budgets per user. The brief asks for a design that respects free-tier limits, and the same limiter and budgets provide that. Free tiers were considered and not chosen: Gemini Flash allows about 20 requests a day (third-party reading), and Groq's 8K tokens per minute is too small for document context.
+Luna accepts tools together with reasoning only through the Responses API. We send `store=false`, so no conversation is stored there for later calls, and pass its encrypted reasoning back between calls. Questions and what the tools return for them (passages, pages, table rows) are sent to OpenAI.
+
+The model name comes from settings. All calls pass through a limiter in Redis that every replica shares, with a daily token budget per user. Its defaults, 300 requests and 400K tokens a minute, are deliberately low: set them to the limits of the account, because about ten questions at once already wait for them. The brief asks for a design that respects free-tier limits, and the same limiter and budgets provide that. Free tiers were considered and not chosen: Gemini Flash allows about 20 requests a day (third-party reading), and Groq's 8K tokens per minute is too small for document context.
 
 ## 11. Observability and evaluation
 
-MLflow 3.19 with a Postgres backend. Traces cover ingestion and chat, grouped by conversation. Postgres holds per-document and per-query totals for the product UI.
+MLflow 3.19 with its own database in Postgres. Traces cover ingestion, grouped by document, and answers, grouped by conversation, with every model and tool call. They start in `worker` and `ai`; the API does no work worth tracing. Tracing never stops the product: without MLflow, answers continue untraced. Traces contain questions and document text, so MLflow must stay as private as the database. Its background job workers are off, which halves its memory to about 390 MB. Postgres holds per-document and per-query totals for the product UI.
 
 Pass/fail checks are deterministic where possible: expected value, expected source page, refusal on unanswerable questions. Judges cover groundedness and completeness only.
 
@@ -314,4 +346,4 @@ Cells are read from the HTML itself, so there is no OCR or table-detection error
 
 ## 13. Limits
 
-Proposed defaults, all configurable: 50 MB and 300 pages per file, 20 documents per user, 500 new pages per user per day, 2 concurrent ingestions, 20 questions per hour.
+Proposed defaults, all configurable: 50 MB and 300 pages per file, 20 documents per user, 500 new pages per user per day, 2 concurrent ingestions, 20 questions per hour. Built so far: file size, and 2 million model tokens per user per day.

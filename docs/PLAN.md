@@ -10,7 +10,7 @@ Phases 1 to 6 form the **baseline**: upload a document, ask a question, get a ve
 | 2 | Parsing | Every page is parsed, tracked and retried on its own | Done |
 | 3 | Tables and quality | Tables are queryable, problems are flagged, repeat work is skipped | Done |
 | 4 | Retrieval | A question finds the right passages and tables | Done |
-| 5 | Cited answers | Streaming, verified answers across documents, or a refusal | |
+| 5 | Cited answers | Streaming, verified answers across documents, or a refusal | Done |
 | 6 | Evaluation | Automated pass/fail report. **Baseline complete** | |
 | 7 | Backend additions | Guardrail, charts, limits, better handling of poor scans and figures | |
 | 8 | MCP and sign-in | Tools behind MCP, with Keycloak OAuth and roles | |
@@ -220,7 +220,7 @@ compose.yaml
 6. `conversations`, `messages`, `citations`, and usage per query: tokens, cost, duration, outcome.
 7. API: create and list conversations, send a message, stream events (`status`, `claim`, `refusal`, `done`, `error`), cancel, reconnect.
 8. A shared rate limiter for model calls, and token budgets.
-9. MLflow tracing across API, agent, tools and ingestion, grouped by conversation.
+9. MLflow tracing of the agent, its tools and ingestion, grouped by conversation or document.
 
 **Prompt rules.** Instructions describe behaviour in general terms. They contain no sample questions from the test set, no expected answers and no domain vocabulary.
 

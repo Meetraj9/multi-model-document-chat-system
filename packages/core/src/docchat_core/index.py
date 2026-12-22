@@ -35,6 +35,7 @@ from qdrant_client.models import (
 
 from docchat_core.chunks import ChunkKind
 from docchat_core.embedding import EmbeddingClient, ModelInfo
+from docchat_core.http import CONNECTION_LIMITS
 from docchat_core.settings import CoreSettings
 
 _COLLECTION_PREFIX = "chunks-"
@@ -94,7 +95,11 @@ class ChunkIndex:
 
     @classmethod
     def connect(cls, settings: CoreSettings, embedder: EmbeddingClient) -> Self:
-        client = AsyncQdrantClient(url=settings.qdrant_url, timeout=settings.qdrant_timeout_seconds)
+        client = AsyncQdrantClient(
+            url=settings.qdrant_url,
+            timeout=settings.qdrant_timeout_seconds,
+            limits=CONNECTION_LIMITS,
+        )
         return cls(
             client,
             embedder,

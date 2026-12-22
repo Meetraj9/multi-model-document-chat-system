@@ -253,3 +253,44 @@ async def test_an_invalid_search_is_refused(client: AsyncClient, body: dict[str,
 async def test_search_needs_an_identity() -> None:
     async with AsyncClient(base_url=API_URL) as anonymous:
         assert (await anonymous.post("/search", json={"query": "a"})).status_code == 401
+
+
+async def test_conversations_belong_to_their_user(client: AsyncClient) -> None:
+    created = await client.post("/conversations")
+    assert created.status_code == 201
+    path = f"/conversations/{created.json()['id']}"
+    assert (await client.get("/conversations")).json() == {"items": [created.json()], "total": 1}
+    assert (await client.get(f"{path}/messages")).json() == []
+
+    other = {"X-User-Id": f"user-{uuid4()}"}
+    question = {"question": "What is this?"}
+    missing = await client.get(f"/conversations/{uuid4()}", headers=other)
+    for response in (
+        await client.get(path, headers=other),
+        await client.get(f"{path}/messages", headers=other),
+        await client.post(f"{path}/messages", json=question, headers=other),
+        await client.delete(path, headers=other),
+    ):
+        assert (response.status_code, response.json()) == (404, missing.json())
+    assert (await client.get("/conversations", headers=other)).json()["total"] == 0
+
+    assert (await client.delete(path)).status_code == 204
+    assert (await client.get(path)).status_code == 404
+
+
+async def test_unusable_questions_are_refused(client: AsyncClient) -> None:
+    path = f"/conversations/{(await client.post('/conversations')).json()['id']}/messages"
+    for question in ("", "   ", "x" * 100_000):
+        assert (await client.post(path, json={"question": question})).status_code == 422
+    assert (await client.get(path)).json() == []
+
+
+async def test_unknown_messages_are_not_found(client: AsyncClient) -> None:
+    path = f"/conversations/{(await client.post('/conversations')).json()['id']}/messages/{uuid4()}"
+    for response in (
+        await client.get(path),
+        await client.get(f"{path}/events"),
+        await client.post(f"{path}/cancel"),
+    ):
+        assert response.status_code == 404
+        assert response.json()["detail"]["code"] == "message_not_found"

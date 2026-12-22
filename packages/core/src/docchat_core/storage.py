@@ -8,6 +8,8 @@ from typing import BinaryIO
 import httpx
 from pydantic import BaseModel, Field
 
+from docchat_core.http import CONNECTION_LIMITS
+
 CHUNK_BYTES = 1024 * 1024
 
 
@@ -27,7 +29,9 @@ class Folder(BaseModel):
 
 class FileStorage:
     def __init__(self, base_url: str, timeout_seconds: float) -> None:
-        self._client = httpx.AsyncClient(base_url=base_url, timeout=timeout_seconds)
+        self._client = httpx.AsyncClient(
+            base_url=base_url, timeout=timeout_seconds, limits=CONNECTION_LIMITS
+        )
 
     async def upload(self, key: str, body: BinaryIO, content_type: str) -> None:
         size = body.seek(0, os.SEEK_END)

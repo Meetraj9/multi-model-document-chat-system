@@ -1,7 +1,7 @@
 import asyncio
 
 from alembic import context
-from docchat_core import chunks, documents  # noqa: F401
+from docchat_core import chunks, conversations, documents  # noqa: F401
 from docchat_core.database import Base, create_engine
 from docchat_core.settings import CoreSettings
 from sqlalchemy import Connection

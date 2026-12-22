@@ -1,5 +1,6 @@
 import logging
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Mapping
+from enum import StrEnum
 from typing import cast
 from uuid import UUID
 
@@ -7,12 +8,14 @@ from pydantic import BaseModel
 from redis.asyncio import Redis
 from redis.exceptions import RedisError
 
+from docchat_core.conversations import Citation, MessageStatus, Usage
 from docchat_core.documents import DocumentStatus, PageMethod, PageStatus
 
 logger = logging.getLogger(__name__)
 
 EVENT_TTL_SECONDS = 24 * 60 * 60
-MAX_EVENTS_PER_DOCUMENT = 5_000
+MAX_EVENTS_PER_STREAM = 5_000
+FIRST_EVENT_ID = "0-0"
 
 
 class DocumentEvent(BaseModel):
@@ -28,55 +31,109 @@ class PageEvent(BaseModel):
     error_code: str | None = None
 
 
+class AnswerStage(StrEnum):
+    THINKING = "thinking"
+    SEARCHING = "searching"
+    READING = "reading"
+    CALCULATING = "calculating"
+    CHECKING = "checking"
+
+
+class StatusEvent(BaseModel):
+    stage: AnswerStage
+    detail: str | None = None
+
+
+class ClaimEvent(BaseModel):
+    position: int
+    text: str
+    citations: list[Citation]
+
+
+class RefusalEvent(BaseModel):
+    """What the documents do not say. It follows the claims if part of the question is answered."""
+
+    reason: str
+
+
+class DoneEvent(BaseModel):
+    outcome: MessageStatus
+    removed_claims: int
+    usage: Usage
+
+
+class ErrorEvent(BaseModel):
+    code: str
+    message: str
+
+
 type _Entry = tuple[bytes, dict[bytes, bytes]]
 type IngestionEvent = DocumentEvent | PageEvent
-
-_EVENT_TYPES: dict[str, type[DocumentEvent] | type[PageEvent]] = {
-    "document": DocumentEvent,
-    "page": PageEvent,
-}
+type AnswerEvent = StatusEvent | ClaimEvent | RefusalEvent | DoneEvent | ErrorEvent
 
 
-def event_name(event: IngestionEvent) -> str:
-    return "document" if isinstance(event, DocumentEvent) else "page"
+class EventLog[E: BaseModel]:
+    """Progress that a client can follow live, and again from the last event it received."""
 
-
-def _stream_key(document_id: UUID) -> str:
-    return f"events:documents:{document_id}"
-
-
-class IngestionEvents:
-    def __init__(self, redis: Redis) -> None:
+    def __init__(self, redis: Redis, prefix: str, types: Mapping[str, type[E]]) -> None:
         self._redis = redis
+        self._prefix = prefix
+        self._types = types
+        self._names = {event_type: name for name, event_type in types.items()}
 
-    async def publish(self, document_id: UUID, event: IngestionEvent) -> None:
-        key = _stream_key(document_id)
+    def name(self, event: E) -> str:
+        return self._names[type(event)]
+
+    async def publish(self, subject: UUID, event: E) -> None:
+        key = self._key(subject)
         try:
             async with self._redis.pipeline(transaction=False) as pipeline:
                 pipeline.xadd(
                     key,
-                    {"name": event_name(event), "data": event.model_dump_json()},
-                    maxlen=MAX_EVENTS_PER_DOCUMENT,
+                    {"name": self.name(event), "data": event.model_dump_json()},
+                    maxlen=MAX_EVENTS_PER_STREAM,
                 )
                 pipeline.expire(key, EVENT_TTL_SECONDS)
                 await pipeline.execute()
         except RedisError:
             # Progress is a convenience: Postgres holds the real state.
-            logger.warning("Could not publish progress for %s", document_id, exc_info=True)
+            logger.warning("Could not publish progress for %s", subject, exc_info=True)
 
-    async def latest_id(self, document_id: UUID) -> str:
-        entries = cast(list[_Entry], await self._redis.xrevrange(_stream_key(document_id), count=1))
-        return entries[0][0].decode() if entries else "0-0"
+    async def latest_id(self, subject: UUID) -> str:
+        entries = cast(list[_Entry], await self._redis.xrevrange(self._key(subject), count=1))
+        return entries[0][0].decode() if entries else FIRST_EVENT_ID
 
     async def read(
-        self, document_id: UUID, after_id: str, block_ms: int
-    ) -> AsyncIterator[tuple[str, IngestionEvent]]:
-        key = _stream_key(document_id)
+        self, subject: UUID, after_id: str, block_ms: int | None
+    ) -> AsyncIterator[tuple[str, E]]:
         streams = cast(
             list[tuple[bytes, list[_Entry]]],
-            await self._redis.xread({key: after_id}, block=block_ms),
+            await self._redis.xread({self._key(subject): after_id}, block=block_ms),
         )
         for _, entries in streams or []:
             for entry_id, fields in entries:
-                event_type = _EVENT_TYPES[fields[b"name"].decode()]
+                event_type = self._types[fields[b"name"].decode()]
                 yield entry_id.decode(), event_type.model_validate_json(fields[b"data"])
+
+    def _key(self, subject: UUID) -> str:
+        return f"{self._prefix}:{subject}"
+
+
+class IngestionEvents(EventLog[IngestionEvent]):
+    def __init__(self, redis: Redis) -> None:
+        super().__init__(redis, "events:documents", {"document": DocumentEvent, "page": PageEvent})
+
+
+class AnswerEvents(EventLog[AnswerEvent]):
+    def __init__(self, redis: Redis) -> None:
+        super().__init__(
+            redis,
+            "events:messages",
+            {
+                "status": StatusEvent,
+                "claim": ClaimEvent,
+                "refusal": RefusalEvent,
+                "done": DoneEvent,
+                "error": ErrorEvent,
+            },
+        )

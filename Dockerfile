@@ -7,6 +7,7 @@ WORKDIR /app
 ARG PACKAGE
 COPY pyproject.toml uv.lock ./
 COPY packages/core/pyproject.toml packages/core/
+COPY services/ai/pyproject.toml services/ai/
 COPY services/api/pyproject.toml services/api/
 COPY services/embedding/pyproject.toml services/embedding/
 COPY services/worker/pyproject.toml services/worker/

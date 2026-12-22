@@ -3,6 +3,7 @@ import contextlib
 import logging
 import time
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import AbstractContextManager
 from typing import Annotated
 from uuid import UUID
 
@@ -12,6 +13,7 @@ from docchat_core.events import IngestionEvents
 from docchat_core.index import ChunkIndex
 from docchat_core.queue import TaskName, create_broker
 from docchat_core.storage import FileStorage
+from docchat_core.tracing import configure_tracing, trace
 from redis.asyncio import Redis
 from taskiq import Context, TaskiqDepends, TaskiqEvents, TaskiqState
 
@@ -45,6 +47,7 @@ async def _maintain(ingestion: Ingestion) -> None:
 
 @broker.on_event(TaskiqEvents.WORKER_STARTUP)
 async def startup(state: TaskiqState) -> None:
+    await asyncio.to_thread(configure_tracing, settings)
     state.engine = create_engine(settings.database_url)
     state.redis = Redis.from_url(str(settings.redis_url))
     state.storage = FileStorage(settings.storage_url, settings.storage_timeout_seconds)
@@ -84,23 +87,39 @@ async def shutdown(state: TaskiqState) -> None:
     await state.engine.dispose()
 
 
+def _traced(
+    task: TaskName, document_id: UUID, context: Context, **inputs: object
+) -> AbstractContextManager[object]:
+    """All jobs of one document share a session."""
+    return trace(
+        task,
+        request_id=context.message.task_id,
+        session_id=str(document_id),
+        inputs={"document_id": str(document_id), **inputs},
+    )
+
+
 @broker.task(task_name=TaskName.PROCESS_DOCUMENT)
 async def process_document(document_id: UUID, context: Annotated[Context, TaskiqDepends()]) -> None:
-    await context.state.ingestion.process_document(document_id)
+    with _traced(TaskName.PROCESS_DOCUMENT, document_id, context):
+        await context.state.ingestion.process_document(document_id)
 
 
 @broker.task(task_name=TaskName.PARSE_PAGES)
 async def parse_pages(
     document_id: UUID, numbers: list[int], context: Annotated[Context, TaskiqDepends()]
 ) -> None:
-    await context.state.ingestion.parse_pages(document_id, numbers)
+    with _traced(TaskName.PARSE_PAGES, document_id, context, numbers=numbers):
+        await context.state.ingestion.parse_pages(document_id, numbers)
 
 
 @broker.task(task_name=TaskName.BUILD_TABLES)
 async def build_tables(document_id: UUID, context: Annotated[Context, TaskiqDepends()]) -> None:
-    await context.state.ingestion.build_tables(document_id)
+    with _traced(TaskName.BUILD_TABLES, document_id, context):
+        await context.state.ingestion.build_tables(document_id)
 
 
 @broker.task(task_name=TaskName.INDEX_DOCUMENT)
 async def index_document(document_id: UUID, context: Annotated[Context, TaskiqDepends()]) -> None:
-    await context.state.ingestion.index_document(document_id)
+    with _traced(TaskName.INDEX_DOCUMENT, document_id, context):
+        await context.state.ingestion.index_document(document_id)

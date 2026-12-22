@@ -4,7 +4,6 @@ from typing import Annotated, Any
 from uuid import UUID
 
 from docchat_core.documents import MediaType, PageStatus
-from docchat_core.events import event_name
 from docchat_core.storage import StorageError
 from fastapi import APIRouter, Header, HTTPException, Query, UploadFile, status
 from fastapi.responses import StreamingResponse
@@ -184,4 +183,4 @@ async def stream_events(
     last_event_id: Annotated[str | None, Header(pattern=r"^\d+-\d+$")] = None,
 ) -> AsyncIterator[ServerSentEvent]:
     async for event_id, event in progress.follow(resources, document, last_event_id):
-        yield ServerSentEvent(id=event_id, event=event_name(event), data=event)
+        yield ServerSentEvent(id=event_id, event=resources.events.name(event), data=event)

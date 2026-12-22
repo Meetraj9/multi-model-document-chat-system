@@ -6,6 +6,7 @@ x-app-environment: &app-environment
   STORAGE_URL: http://storage:8888
   QDRANT_URL: http://qdrant:6333
   EMBEDDING_URL: http://embedding:8000
+  MLFLOW_TRACKING_URI: http://mlflow:5000
 
 x-app-dependencies: &app-dependencies
   migrate:
@@ -86,6 +87,47 @@ services:
     restart: unless-stopped
     mem_limit: 1536m
 
+  # Also creates the database on servers that were set up before MLflow was added.
+  mlflow-database:
+    image: postgres:18.7-alpine
+    command: ["sh", "-c", "createdb mlflow || psql --dbname mlflow --command 'SELECT 1'"]
+    environment: &mlflow-environment
+      PGHOST: postgres
+      PGUSER: docchat
+      PGPASSWORD: ${POSTGRES_PASSWORD:?}
+    depends_on:
+      postgres:
+        condition: service_healthy
+
+  mlflow:
+    image: ghcr.io/mlflow/mlflow:v3.19.0-full
+    command:
+      - mlflow
+      - server
+      - --host=0.0.0.0
+      - --port=5000
+      - --workers=1
+      - --backend-store-uri=postgresql+psycopg2:///mlflow
+      - --artifacts-destination=/mlflow/artifacts
+      - --allowed-hosts=mlflow:*,localhost:*,127.0.0.1:*
+    environment:
+      <<: *mlflow-environment
+      MLFLOW_DISABLE_TELEMETRY: "true"
+      # Its job workers only serve features that are not used, and take hundreds of megabytes.
+      MLFLOW_SERVER_ENABLE_JOB_EXECUTION: "false"
+    ports: ["127.0.0.1:${MLFLOW_PORT:-55000}:5000"]
+    volumes: ["mlflow:/mlflow/artifacts"]
+    depends_on:
+      mlflow-database:
+        condition: service_completed_successfully
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:5000/health')"]
+      interval: 10s
+      start_period: 90s
+      start_interval: 3s
+    restart: unless-stopped
+    mem_limit: 768m
+
   migrate:
     build: &api-build
       context: .
@@ -105,6 +147,7 @@ services:
     command: ["uvicorn", "--factory", "docchat_api.main:create_app", "--host", "0.0.0.0"]
     environment:
       <<: *app-environment
+      AI_URL: http://ai:8000
       DEV_AUTH_ENABLED: ${DEV_AUTH_ENABLED:-false}
     ports: ["127.0.0.1:${API_PORT:-8000}:8000"]
     depends_on: *app-dependencies
@@ -114,6 +157,35 @@ services:
       start_period: 20s
     restart: unless-stopped
     mem_limit: 256m
+
+  ai:
+    build:
+      context: .
+      target: service
+      args:
+        PACKAGE: docchat-ai
+    image: docchat-ai
+    command: ["uvicorn", "--factory", "docchat_ai.main:create_app", "--host", "0.0.0.0"]
+    environment:
+      <<: *app-environment
+      OPENAI_API_KEY: ${OPENAI_API_KEY:?}
+      MODEL_REQUESTS_PER_MINUTE: ${MODEL_REQUESTS_PER_MINUTE:-300}
+      MODEL_TOKENS_PER_MINUTE: ${MODEL_TOKENS_PER_MINUTE:-400000}
+    # Only this machine and the other services can reach it. It trusts the API to check users.
+    ports: ["127.0.0.1:${AI_PORT:-58002}:8000"]
+    depends_on:
+      <<: *app-dependencies
+      embedding:
+        condition: service_healthy
+      mlflow:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health/live')"]
+      interval: 10s
+      start_period: 60s
+      start_interval: 2s
+    restart: unless-stopped
+    mem_limit: 512m
 
   models:
     build: &worker-build
@@ -137,6 +209,8 @@ services:
       <<: *app-dependencies
       embedding:
         condition: service_healthy
+      mlflow:
+        condition: service_healthy
       models:
         condition: service_completed_successfully
     restart: unless-stopped
@@ -149,4 +223,5 @@ volumes:
   storage:
   qdrant:
   embedding:
+  mlflow:
   models:

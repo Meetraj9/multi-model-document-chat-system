@@ -3,7 +3,7 @@ name = "docchat-worker"
 version = "0.1.0"
 requires-python = ">=3.13,<3.14"
 dependencies = [
-    "docchat-core",
+    "docchat-core[tracing]",
     "docling[htmlrender,rapidocr]>=2.159",
     "torch",
     "torchvision",

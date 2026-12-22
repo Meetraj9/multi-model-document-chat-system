@@ -14,6 +14,9 @@ dependencies = [
     "taskiq-redis>=1.2",
 ]
 
+[project.optional-dependencies]
+tracing = ["mlflow-tracing>=3.19"]
+
 [build-system]
 requires = ["uv_build>=0.7.15,<1"]
 build-backend = "uv_build"

@@ -22,3 +22,7 @@ class CoreSettings(BaseSettings):
     embedding_url: str
     # A batch of long passages can take a while on a busy CPU.
     embedding_timeout_seconds: float = 180
+
+    # Traces are written only if an address is set.
+    mlflow_tracking_uri: str | None = None
+    mlflow_experiment: str = "docchat"
