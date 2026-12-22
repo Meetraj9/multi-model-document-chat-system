@@ -11,10 +11,10 @@ COPY services/ai/pyproject.toml services/ai/
 COPY services/api/pyproject.toml services/api/
 COPY services/embedding/pyproject.toml services/embedding/
 COPY services/worker/pyproject.toml services/worker/
-RUN uv sync --frozen --no-dev --no-install-workspace --package ${PACKAGE}
+RUN uv sync --frozen --no-default-groups --no-install-workspace --package ${PACKAGE}
 COPY packages packages
 COPY services services
-RUN uv sync --locked --no-dev --no-editable --package ${PACKAGE}
+RUN uv sync --locked --no-default-groups --no-editable --package ${PACKAGE}
 
 FROM python:3.13-slim-trixie AS service
 RUN useradd --create-home --uid 1000 app

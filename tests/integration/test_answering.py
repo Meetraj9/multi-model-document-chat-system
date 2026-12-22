@@ -691,7 +691,11 @@ async def test_a_question_is_not_lost_when_the_ai_service_is_down(resources: Res
 
 async def test_only_one_question_at_a_time_and_a_daily_limit(resources: Resources) -> None:
     conversation = await conversations.create_conversation(resources, owner_id=uuid4().hex)
-    used = TokenUsage(message_id=uuid4(), owner_id=conversation.owner_id, tokens=3_000_000)
+    used = TokenUsage(
+        message_id=uuid4(),
+        owner_id=conversation.owner_id,
+        tokens=resources.settings.daily_tokens_per_user + 1,
+    )
     async with resources.sessions.begin() as session:
         session.add_all([Message(conversation_id=conversation.id, question="First"), used])
     with pytest.raises(conversations.BudgetReachedError):

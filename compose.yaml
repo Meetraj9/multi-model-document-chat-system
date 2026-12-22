@@ -148,6 +148,7 @@ services:
     environment:
       <<: *app-environment
       AI_URL: http://ai:8000
+      DAILY_TOKENS_PER_USER: ${DAILY_TOKENS_PER_USER:-2000000}
       DEV_AUTH_ENABLED: ${DEV_AUTH_ENABLED:-false}
     ports: ["127.0.0.1:${API_PORT:-8000}:8000"]
     depends_on: *app-dependencies

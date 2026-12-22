@@ -11,7 +11,7 @@ Phases 1 to 6 form the **baseline**: upload a document, ask a question, get a ve
 | 3 | Tables and quality | Tables are queryable, problems are flagged, repeat work is skipped | Done |
 | 4 | Retrieval | A question finds the right passages and tables | Done |
 | 5 | Cited answers | Streaming, verified answers across documents, or a refusal | Done |
-| 6 | Evaluation | Automated pass/fail report. **Baseline complete** | |
+| 6 | Evaluation | Automated pass/fail report. **Baseline complete** | Done |
 | 7 | Backend additions | Guardrail, charts, limits, better handling of poor scans and figures | |
 | 8 | MCP and sign-in | Tools behind MCP, with Keycloak OAuth and roles | |
 | 9 | Frontend | Document library and split-screen chat | |
@@ -274,6 +274,14 @@ compose.yaml
 - **Poor scans and figures:** regions with low OCR confidence, and figures, are sent to the vision model. Results are marked as model-read, and values read from charts as approximate.
 - **Generic metadata:** document title, type, dates, organisations and other named entities, stored as name and value pairs with their page.
 - **Pandas sandbox:** only if phase 6 shows questions SQL cannot answer.
+
+Fixes agreed from the phase 6 baseline:
+
+- **Refusals:** an answer is "partly answered" only when some part of what was asked is answered. Related facts around a missing answer make it a refusal.
+- **Citations of numbers:** a number must be cited to a page or a region of one. A citation of a whole document cannot support a number.
+- **Quotes inside tables:** a quote that falls in a table is cited as its cells, with their row and column labels, so the reader sees which column a value came from.
+- **Misaligned table headers:** tables whose header does not line up with their columns are flagged and sent to the vision model with poor scans.
+- **Calculations:** the calculation is shown with its claim, and the groundedness judge checks that its operation matches the claim.
 
 **Done when** each addition improves or does not harm the phase 6 report, and limits hold under simultaneous requests.
 

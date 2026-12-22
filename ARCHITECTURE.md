@@ -314,7 +314,19 @@ The model name comes from settings. All calls pass through a limiter in Redis th
 
 MLflow 3.19 with its own database in Postgres. Traces cover ingestion, grouped by document, and answers, grouped by conversation, with every model and tool call. They start in `worker` and `ai`; the API does no work worth tracing. Tracing never stops the product: without MLflow, answers continue untraced. Traces contain questions and document text, so MLflow must stay as private as the database. Its background job workers are off, which halves its memory to about 390 MB. Postgres holds per-document and per-query totals for the product UI.
 
-Pass/fail checks are deterministic where possible: expected value, expected source page, refusal on unanswerable questions. Judges cover groundedness and completeness only.
+Each answer trace records `pages_seen`: the pages whose content a tool returned. It separates "search never found the page" from "the page was found but misread".
+
+### Evaluation
+
+`uv run python -m evals.answers.run FOLDER --repeat N` uploads the corpus (checked by SHA-256), asks every question through the running API as a dedicated evaluation user, scores the answers with `mlflow.genai.evaluate`, logs a run and a Markdown report per repeat, and exits non-zero if any question fails. Questions are an MLflow dataset named by the hash of the question file, so a changed question set is a new dataset. MLflow sits in its own dependency group, kept out of the service images.
+
+- **Corpus.** 13 documents in `evals/retrieval/documents.json`, with source, licence and hash: company filings (5, 38%), research papers, public guidance, a technical handbook, government statistics, scanned forms and a web page. The files are not in the repository.
+- **Questions.** 67 in `evals/answers/questions.json`: lookups, calculations, comparisons across years and documents, trends, narrative, multi-turn follow-ups (earlier turns are asked first in the same conversation), false premises and unanswerable. 32 are held out and reported separately; scanned forms are held out entirely. Every question is tagged with its kind of document, and results are reported by split and by kind.
+- **Deterministic checks decide pass or fail.** Each expected value must be stated within its tolerance; a number printed with a scale word ("97.0 billion") may be rounded to its printed precision. Each evidence group must be cited on at least one of its pages; a group lists every page that states the fact, so a correct citation from another document is accepted. Unanswerable questions must be refused, answerable ones must not be.
+- **Judges** report groundedness and completeness but do not decide pass or fail. Groundedness sees each claim with its cited evidence as the reader would: file and page, quote, table title, scale and cells, and any calculation. Completeness sees the question and the facts expected. The judge is the same model as the one answering, which may share its blind spots; the reports show each rationale so a person can check a sample. On the baseline, a person agreed with two of three sampled "not grounded" verdicts; the third asked a quote to repeat a year that its document gives in its own context.
+- **Cause of failure** is assigned by rule, in order: a service error; claims removed by verification (`verification`); an expected value missing from the parsed text of its pages (`table` if those pages have tables, else `parsing`); an expected page never returned to the model (`retrieval`); otherwise `reasoning`. The rule is a first sort; table header errors show up as `reasoning` because the wrong value is in the parsed text.
+- **Variance.** `--repeat` runs the set again and lists the questions whose outcome changed between runs.
+- **Cost.** One run uses about 1.5 million model tokens, mostly cached, so the evaluation user needs a higher `DAILY_TOKENS_PER_USER`.
 
 ## 12. Data
 

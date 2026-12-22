@@ -183,6 +183,13 @@ def test_values_from_text_can_be_calculated_with_if_they_are_cited() -> None:
         assert not check(evidence, claim, *sources).claims
 
 
+def test_the_pages_that_tools_returned_are_known() -> None:
+    evidence = Evidence()
+    evidence.add_passage(passage("Output rose."))
+    evidence.add_table(table())
+    assert evidence.pages_seen() == [("report.pdf", 4), ("report.pdf", 5)]
+
+
 def test_a_page_is_cited_at_the_element_that_holds_the_quote() -> None:
     elements = [
         ElementContent(kind=ElementKind.TEXT, text=text, region=region(top))

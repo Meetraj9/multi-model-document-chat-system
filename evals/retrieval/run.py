@@ -4,7 +4,7 @@ A question counts as answered at the rank where all the evidence it needs has be
 questions in evals/answers are searched as they are written, without splitting them up.
 
 Put the files listed in documents.json into one folder, then run:
-    uv run python evals/retrieval/run.py FOLDER
+    uv run python -m evals.retrieval.run FOLDER
 """
 
 import argparse
@@ -15,6 +15,8 @@ from pathlib import Path
 import httpx
 from pydantic import BaseModel, TypeAdapter
 
+from evals.documents import load_sources, upload
+
 HERE = Path(__file__).parent
 QUESTION_SETS = {
     "search": HERE / "questions.json",
@@ -22,11 +24,6 @@ QUESTION_SETS = {
 }
 CUTOFFS = (1, 5, 10)
 SEARCH_LIMIT = 20
-FINAL = {"completed", "completed_with_issues", "failed"}
-
-
-class Source(BaseModel):
-    file: str
 
 
 class Question(BaseModel):
@@ -42,19 +39,6 @@ class Outcome(BaseModel):
     # None if some of the evidence was not found.
     rank: int | None
     milliseconds: float
-
-
-def upload(client: httpx.Client, folder: Path, sources: list[Source]) -> None:
-    present = {item["filename"] for item in client.get("/documents").json()["items"]}
-    for source in sources:
-        if source.file not in present:
-            content = (folder / source.file).read_bytes()
-            client.post("/documents", files={"file": (source.file, content)}).raise_for_status()
-    while True:
-        documents = client.get("/documents").json()["items"]
-        if all(document["status"] in FINAL for document in documents):
-            return
-        time.sleep(2)
 
 
 def ask(client: httpx.Client, question: Question) -> Outcome:
@@ -95,12 +79,11 @@ def main() -> None:
     parser.add_argument("--user", default="retrieval-evaluation")
     arguments = parser.parse_args()
 
-    documents = TypeAdapter(list[Source]).validate_json((HERE / "documents.json").read_bytes())
     outcomes: list[Outcome] = []
     with httpx.Client(
         base_url=arguments.api, headers={"X-User-Id": arguments.user}, timeout=120
     ) as client:
-        upload(client, arguments.folder, documents)
+        upload(client, arguments.folder, load_sources())
         for name, path in QUESTION_SETS.items():
             questions = TypeAdapter(list[Question]).validate_json(path.read_bytes())
             print(f"\n{name}")

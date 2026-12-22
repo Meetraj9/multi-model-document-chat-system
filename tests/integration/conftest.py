@@ -4,6 +4,7 @@ from contextlib import asynccontextmanager
 from typing import cast
 from uuid import uuid4
 
+import mlflow
 import pytest
 from alembic import command
 from docchat_core.database import SessionFactory, create_engine, create_session_factory
@@ -19,9 +20,10 @@ from sqlalchemy import text
 from .stubs import StubEmbedder
 
 
-@pytest.fixture(scope="session")
+@pytest.fixture(scope="session", autouse=True)
 def settings() -> CoreSettings:
-    return CoreSettings()
+    mlflow.tracing.disable()
+    return CoreSettings(mlflow_tracking_uri=None)
 
 
 @pytest.fixture(scope="session")

@@ -301,6 +301,19 @@ class Evidence:
     def document_id(self, source_id: str) -> UUID | None:
         return self._documents.get(source_id)
 
+    def pages_seen(self) -> list[tuple[str, int]]:
+        """Pages whose content a tool returned, which shows whether search found the evidence."""
+        seen: set[tuple[str, int]] = set()
+        for source in self.sources.values():
+            match source:
+                case PassageSource(passage=passage):
+                    seen.add((passage.filename, passage.page))
+                case PageSource(page=page):
+                    seen.add((page.filename, page.page))
+                case TableSource(table=table):
+                    seen.update((table.filename, place.page) for place in table.places)
+        return sorted(seen)
+
     def table_id(self, source_id: str) -> UUID | None:
         return self._tables.get(source_id)
 

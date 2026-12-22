@@ -17,9 +17,13 @@ dev = [
     "pytest-asyncio",
     "ruff",
 ]
+evals = [
+    "mlflow==3.19.0",
+]
 
 [tool.uv]
 package = false
+default-groups = ["dev", "evals"]
 
 [[tool.uv.index]]
 name = "pytorch-cpu"
@@ -48,7 +52,7 @@ select = ["ASYNC", "B", "E", "F", "I", "N", "PTH", "RUF", "S", "SIM", "UP"]
 
 [tool.mypy]
 strict = true
-packages = ["docchat_core", "docchat_ai", "docchat_api", "docchat_embedding", "docchat_worker"]
+packages = ["docchat_core", "docchat_ai", "docchat_api", "docchat_embedding", "docchat_worker", "evals"]
 plugins = ["pydantic.mypy"]
 
 [[tool.mypy.overrides]]
@@ -64,4 +68,4 @@ asyncio_mode = "auto"
 asyncio_default_fixture_loop_scope = "session"
 asyncio_default_test_loop_scope = "session"
 addopts = "--import-mode=importlib"
-testpaths = ["packages", "services", "tests"]
+testpaths = ["packages", "services", "tests", "evals"]

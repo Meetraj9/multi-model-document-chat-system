@@ -42,4 +42,11 @@ uv run ruff check && uv run mypy && uv run pytest
 
 Integration tests need the API, worker and embedding service running. They use a scripted model, so they cost nothing and need no key.
 
-To measure search quality, put the files listed in [evals/retrieval/documents.json](evals/retrieval/documents.json) into one folder and run `uv run python evals/retrieval/run.py FOLDER`. The questions and their expected pages are in the same place. [evals/answers/questions.json](evals/answers/questions.json) adds questions that need several years of reports, with their expected answers.
+To measure quality, put the files listed in [evals/retrieval/documents.json](evals/retrieval/documents.json) into one folder; the list gives each file's source, licence and checksum. With the services running:
+
+```sh
+uv run python -m evals.retrieval.run FOLDER                    # does search find the right pages
+uv run python -m evals.answers.run FOLDER --repeat 3   # are the answers right
+```
+
+The second command asks the questions in [evals/answers/questions.json](evals/answers/questions.json) through the API, checks values, cited pages and refusals, and asks two judges for groundedness and completeness. Results go to MLflow and to `data/evaluation/reports`. It exits with 1 if any question fails. One run uses about 1.5 million model tokens, so raise `DAILY_TOKENS_PER_USER` before repeating it.

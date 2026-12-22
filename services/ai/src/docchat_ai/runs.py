@@ -179,6 +179,7 @@ class Runs:
                     "claims": [claim.text for claim in verified.claims],
                     "missing": verified.missing,
                     "removed_claims": verified.removed_claims,
+                    "pages_seen": toolset.evidence.pages_seen(),
                 }
             )
             return verified
