@@ -1,11 +1,13 @@
 import asyncio
-from collections.abc import AsyncIterator
+import socket
+from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import asynccontextmanager
 from typing import cast
 from uuid import uuid4
 
 import mlflow
 import pytest
+import uvicorn
 from alembic import command
 from docchat_core.database import SessionFactory, create_engine, create_session_factory
 from docchat_core.embedding import EmbeddingClient
@@ -13,10 +15,14 @@ from docchat_core.index import ChunkIndex
 from docchat_core.migrate import alembic_config
 from docchat_core.settings import CoreSettings
 from docchat_core.storage import FileStorage
+from docchat_mcp.library import Library
+from docchat_mcp.main import create_app
+from docchat_mcp.settings import McpSettings
 from pydantic import PostgresDsn
 from qdrant_client import AsyncQdrantClient
 from sqlalchemy import text
 
+from .identity import Identity
 from .stubs import StubEmbedder
 
 
@@ -79,3 +85,54 @@ async def sessions(settings: CoreSettings) -> AsyncIterator[SessionFactory]:
 async def empty_database(settings: CoreSettings) -> AsyncIterator[PostgresDsn]:
     async with temporary_database(settings) as database_url:
         yield database_url
+
+
+@pytest.fixture
+async def identity() -> AsyncIterator[Identity]:
+    identity = Identity()
+    yield identity
+    await identity.remove_all()
+
+
+def database_url(sessions: SessionFactory) -> str:
+    url: str = sessions.kw["bind"].url.render_as_string(hide_password=False)
+    return url
+
+
+type StartMcp = Callable[..., Awaitable[str]]
+
+
+@pytest.fixture
+async def start_mcp(
+    settings: CoreSettings, sessions: SessionFactory, storage: FileStorage, index: ChunkIndex
+) -> AsyncIterator[StartMcp]:
+    """Starts MCP servers on free local ports, over the test database and search index."""
+    servers: list[tuple[uvicorn.Server, asyncio.Task[None]]] = []
+
+    async def start(**changes: object) -> str:
+        with socket.socket() as probe:
+            probe.bind(("127.0.0.1", 0))
+            port = probe.getsockname()[1]
+        url = f"http://127.0.0.1:{port}/mcp"
+        mcp_settings = McpSettings(
+            **{
+                **settings.model_dump(exclude={"database_url"}),
+                "database_url": database_url(sessions),
+                "public_url": url,
+                **changes,
+            }
+        )
+        app = create_app(mcp_settings, Library(sessions, storage, index))
+        server = uvicorn.Server(
+            uvicorn.Config(app, host="127.0.0.1", port=port, log_level="warning")
+        )
+        servers.append((server, asyncio.create_task(server.serve())))
+        # Uvicorn offers no event to wait on.
+        while not server.started:  # noqa: ASYNC110
+            await asyncio.sleep(0.02)
+        return url
+
+    yield start
+    for server, serving in servers:
+        server.should_exit = True
+        await serving

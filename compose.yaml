@@ -128,6 +128,48 @@ services:
     restart: unless-stopped
     mem_limit: 768m
 
+  keycloak-database:
+    image: postgres:18.7-alpine
+    command: ["sh", "-c", "createdb keycloak || psql --dbname keycloak --command 'SELECT 1'"]
+    environment: *mlflow-environment
+    depends_on:
+      postgres:
+        condition: service_healthy
+
+  keycloak:
+    image: quay.io/keycloak/keycloak:26.8.4
+    # Development mode serves plain HTTP; phase 10 runs it in production mode behind TLS.
+    command: ["start-dev", "--import-realm"]
+    environment:
+      KC_DB: postgres
+      KC_DB_URL: jdbc:postgresql://postgres:5432/keycloak
+      KC_DB_USERNAME: docchat
+      KC_DB_PASSWORD: ${POSTGRES_PASSWORD:?}
+      # Tokens name this address as their issuer, wherever they were requested from.
+      KC_HOSTNAME: ${KEYCLOAK_URL:-http://localhost:58080}
+      KC_HOSTNAME_BACKCHANNEL_DYNAMIC: "true"
+      KC_HEALTH_ENABLED: "true"
+      KC_BOOTSTRAP_ADMIN_USERNAME: admin
+      KC_BOOTSTRAP_ADMIN_PASSWORD: ${KEYCLOAK_ADMIN_PASSWORD:?}
+      KEYCLOAK_AI_SECRET: ${KEYCLOAK_AI_SECRET:?}
+      KEYCLOAK_EVALUATION_SECRET: ${KEYCLOAK_EVALUATION_SECRET:?}
+      API_AUDIENCE: ${API_AUDIENCE:-docchat-api}
+      MCP_AUDIENCE: ${MCP_AUDIENCE:-docchat-mcp}
+      WEB_URL: ${WEB_URL:-http://localhost:3000}
+    ports: ["127.0.0.1:${KEYCLOAK_PORT:-58080}:8080"]
+    volumes: ["./keycloak/docchat-realm.json:/opt/keycloak/data/import/docchat-realm.json:ro"]
+    depends_on:
+      keycloak-database:
+        condition: service_completed_successfully
+    healthcheck:
+      test: ["CMD-SHELL", "exec 3<>/dev/tcp/127.0.0.1/9000 && printf 'GET /health/ready HTTP/1.0\\r\\n\\r\\n' >&3 && grep -q ' 200 ' <&3"]
+      interval: 5s
+      start_period: 120s
+      start_interval: 3s
+    restart: unless-stopped
+    # Keycloak's guide asks for at least 750 MB.
+    mem_limit: 768m
+
   migrate:
     build: &api-build
       context: .
@@ -152,7 +194,9 @@ services:
       DAILY_QUESTIONS_PER_USER: ${DAILY_QUESTIONS_PER_USER:-300}
       MAX_DOCUMENTS_PER_USER: ${MAX_DOCUMENTS_PER_USER:-200}
       MAX_ACTIVE_DOCUMENTS_PER_USER: ${MAX_ACTIVE_DOCUMENTS_PER_USER:-5}
-      DEV_AUTH_ENABLED: ${DEV_AUTH_ENABLED:-false}
+      AUTH_ISSUER: ${KEYCLOAK_URL:-http://localhost:58080}/realms/docchat
+      AUTH_JWKS_URL: http://keycloak:8080/realms/docchat/protocol/openid-connect/certs
+      AUTH_AUDIENCE: ${API_AUDIENCE:-docchat-api}
     ports: ["127.0.0.1:${API_PORT:-8000}:8000"]
     depends_on: *app-dependencies
     healthcheck:
@@ -175,11 +219,15 @@ services:
       OPENAI_API_KEY: ${OPENAI_API_KEY:?}
       MODEL_REQUESTS_PER_MINUTE: ${MODEL_REQUESTS_PER_MINUTE:-300}
       MODEL_TOKENS_PER_MINUTE: ${MODEL_TOKENS_PER_MINUTE:-400000}
-    # Only this machine and the other services can reach it. It trusts the API to check users.
+      MCP_URL: http://mcp:8000/mcp
+      AUTH_TOKEN_URL: http://keycloak:8080/realms/docchat/protocol/openid-connect/token
+      AUTH_CLIENT_SECRET: ${KEYCLOAK_AI_SECRET:?}
+    # Only this machine and the other services can reach it. The API checks users; this service
+    # acts for them only through tokens that the identity provider exchanges.
     ports: ["127.0.0.1:${AI_PORT:-58002}:8000"]
     depends_on:
       <<: *app-dependencies
-      embedding:
+      mcp:
         condition: service_healthy
       mlflow:
         condition: service_healthy
@@ -187,6 +235,33 @@ services:
       test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health/live')"]
       interval: 10s
       start_period: 60s
+      start_interval: 2s
+    restart: unless-stopped
+    mem_limit: 512m
+
+  mcp:
+    build:
+      context: .
+      target: service
+      args:
+        PACKAGE: docchat-mcp
+    image: docchat-mcp
+    command: ["uvicorn", "--factory", "docchat_mcp.main:create_app", "--host", "0.0.0.0"]
+    environment:
+      <<: *app-environment
+      PUBLIC_URL: http://localhost:${MCP_PORT:-58003}/mcp
+      AUTH_ISSUER: ${KEYCLOAK_URL:-http://localhost:58080}/realms/docchat
+      AUTH_JWKS_URL: http://keycloak:8080/realms/docchat/protocol/openid-connect/certs
+      AUTH_AUDIENCE: ${MCP_AUDIENCE:-docchat-mcp}
+    ports: ["127.0.0.1:${MCP_PORT:-58003}:8000"]
+    depends_on:
+      <<: *app-dependencies
+      embedding:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health/live')"]
+      interval: 10s
+      start_period: 30s
       start_interval: 2s
     restart: unless-stopped
     mem_limit: 512m

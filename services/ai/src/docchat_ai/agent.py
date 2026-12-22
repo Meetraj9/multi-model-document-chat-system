@@ -120,8 +120,8 @@ def build_conversation(
 async def _judge_relevance(
     model: BaseChatModel, settings: AiSettings, toolset: Toolset, history: list[AnyMessage]
 ) -> Relevance:
-    library, user_id = toolset.library, toolset.user_id
-    documents = await library.list_documents(user_id=user_id)
+    library = toolset.library
+    documents = await library.list_documents()
     opening = settings.guard_opening_characters
     listed = "\n".join(
         f"- {document.filename}: "
@@ -130,7 +130,6 @@ async def _judge_relevance(
         for document in documents[: settings.guard_max_documents]
     )
     found = await library.search(
-        user_id=user_id,
         query=str(history[-1].content),
         document_ids=None,
         kinds=None,

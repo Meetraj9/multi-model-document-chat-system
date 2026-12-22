@@ -2,7 +2,7 @@ from pathlib import Path
 
 import pyarrow as pa
 import pytest
-from docchat_ai.sql import QueryError, QueryLimits, read_parts, run_query
+from docchat_core.sql import QueryError, QueryLimits, read_parts, run_query
 
 LIMITS = QueryLimits(memory="128MB", seconds=1, rows=3)
 TABLES = {"T1": pa.table({"row": [1, 2], "label": ["Bolts", "Nuts"], "2024": [40.0, 60.0]})}

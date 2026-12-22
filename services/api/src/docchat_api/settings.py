@@ -1,8 +1,14 @@
+from docchat_core.auth import TokenSettings
 from docchat_core.settings import CoreSettings
 
 
-class ApiSettings(CoreSettings):
-    dev_auth_enabled: bool = False
+class ApiSettings(CoreSettings, TokenSettings):
+    # Tokens must name this audience, and their user must have this role.
+    auth_audience: str = "docchat-api"
+    auth_user_role: str = "user"
+    # A question is answered with the user's token, so it must stay valid this long: the AI
+    # service's run timeout and a margin.
+    question_token_seconds: float = 330
     max_upload_bytes: int = 50 * 1024 * 1024
     readiness_timeout_seconds: float = 3
     event_poll_seconds: float = 10

@@ -3,28 +3,29 @@ import contextlib
 import logging
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
+from typing import Annotated
 from uuid import UUID
 
 import mlflow
 from docchat_core.database import create_engine, create_session_factory
-from docchat_core.embedding import EmbeddingClient
 from docchat_core.events import AnswerEvents
-from docchat_core.index import ChunkIndex
 from docchat_core.model_limits import SharedRateLimiter
-from docchat_core.storage import FileStorage
 from docchat_core.tracing import configure_tracing
-from fastapi import FastAPI, HTTPException, Request, status
+from fastapi import Depends, FastAPI, HTTPException, Request, status
+from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from langchain_openai import ChatOpenAI
 from langgraph.checkpoint.postgres.aio import AsyncPostgresSaver
 from redis.asyncio import Redis
 
 from docchat_ai.agent import build_conversation
 from docchat_ai.checkpoints import delete_orphans, open_checkpointer
-from docchat_ai.library import Library
 from docchat_ai.runs import Runs
 from docchat_ai.settings import AiSettings
+from docchat_ai.tools import ToolsConnector
 
 logger = logging.getLogger(__name__)
+
+_bearer = HTTPBearer(auto_error=False)
 
 
 async def _maintain(runs: Runs, checkpointer: AsyncPostgresSaver, settings: AiSettings) -> None:
@@ -47,9 +48,7 @@ def create_app(settings: AiSettings | None = None) -> FastAPI:
         engine = create_engine(settings.database_url)
         sessions = create_session_factory(engine)
         redis = Redis.from_url(str(settings.redis_url))
-        storage = FileStorage(settings.storage_url, settings.storage_timeout_seconds)
-        embedder = EmbeddingClient(settings.embedding_url, settings.embedding_timeout_seconds)
-        index = ChunkIndex.connect(settings, embedder)
+        tools = ToolsConnector(settings)
         limiter = SharedRateLimiter(
             redis,
             name=settings.model_name,
@@ -74,7 +73,7 @@ def create_app(settings: AiSettings | None = None) -> FastAPI:
             runs = Runs(
                 settings=settings,
                 sessions=sessions,
-                library=Library(sessions, storage, index),
+                tools=tools,
                 events=AnswerEvents(redis),
                 limiter=limiter,
                 conversation=build_conversation(
@@ -93,9 +92,7 @@ def create_app(settings: AiSettings | None = None) -> FastAPI:
                 await maintenance
             await runs.stop()
         await redis.aclose()
-        await storage.close()
-        await index.close()
-        await embedder.close()
+        await tools.close()
         await engine.dispose()
 
     app = FastAPI(title="AI service", lifespan=lifespan)
@@ -105,9 +102,16 @@ def create_app(settings: AiSettings | None = None) -> FastAPI:
         return {"live": True}
 
     @app.post("/runs/{message_id}", status_code=status.HTTP_202_ACCEPTED)
-    async def start_run(message_id: UUID, request: Request) -> None:
+    async def start_run(
+        message_id: UUID,
+        request: Request,
+        credentials: Annotated[HTTPAuthorizationCredentials | None, Depends(_bearer)],
+    ) -> None:
+        """Only the API calls this, with the token of the user who asked."""
+        if credentials is None:
+            raise HTTPException(status.HTTP_401_UNAUTHORIZED, "The user's token is required.")
         runs: Runs = request.app.state.runs
-        if not await runs.start(message_id):
+        if not await runs.start(message_id, credentials.credentials):
             raise HTTPException(status.HTTP_404_NOT_FOUND, "No such question is waiting.")
 
     return app

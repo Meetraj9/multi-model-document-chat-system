@@ -1,4 +1,5 @@
 import logging
+import time
 from collections.abc import AsyncIterator, Sequence
 from typing import Annotated, Any
 from uuid import UUID
@@ -9,7 +10,7 @@ from fastapi.sse import EventSourceResponse, ServerSentEvent
 
 from docchat_api import conversations
 from docchat_api.ai import AiUnavailableError
-from docchat_api.dependencies import CurrentUser, ResourcesDep
+from docchat_api.dependencies import CurrentIdentity, CurrentUser, ResourcesDep
 from docchat_api.errors import api_error, limit_error
 from docchat_api.limits import LimitReachedError
 from docchat_api.schemas import (
@@ -99,17 +100,28 @@ async def delete_conversation(conversation: OwnedConversation, resources: Resour
     status_code=status.HTTP_202_ACCEPTED,
     responses={
         **NOT_FOUND,
+        status.HTTP_401_UNAUTHORIZED: {"model": ErrorResponse},
         status.HTTP_409_CONFLICT: {"model": ErrorResponse},
         status.HTTP_429_TOO_MANY_REQUESTS: {"model": ErrorResponse},
         status.HTTP_503_SERVICE_UNAVAILABLE: {"model": ErrorResponse},
     },
 )
 async def ask(
-    body: QuestionRequest, conversation: OwnedConversation, resources: ResourcesDep
+    body: QuestionRequest,
+    conversation: OwnedConversation,
+    identity: CurrentIdentity,
+    resources: ResourcesDep,
 ) -> MessageResponse:
     """Starts answering a question. Follow the answer with the message's events."""
+    if identity.expires_at - time.time() < resources.settings.question_token_seconds:
+        raise api_error(
+            status.HTTP_401_UNAUTHORIZED,
+            "sign_in_expiring",
+            "Your sign-in expires before the answer would finish. Refresh it and ask again.",
+            headers={"WWW-Authenticate": 'Bearer error="invalid_token"'},
+        )
     try:
-        message = await conversations.ask(resources, conversation, body.question)
+        message = await conversations.ask(resources, conversation, body.question, identity.token)
     except conversations.AlreadyAnsweringError as error:
         raise api_error(
             status.HTTP_409_CONFLICT,

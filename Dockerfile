@@ -10,6 +10,7 @@ COPY packages/core/pyproject.toml packages/core/
 COPY services/ai/pyproject.toml services/ai/
 COPY services/api/pyproject.toml services/api/
 COPY services/embedding/pyproject.toml services/embedding/
+COPY services/mcp/pyproject.toml services/mcp/
 COPY services/worker/pyproject.toml services/worker/
 RUN uv sync --frozen --no-default-groups --no-install-workspace --package ${PACKAGE}
 COPY packages packages

@@ -18,14 +18,24 @@ docker compose up --build
 
 Answers use an OpenAI model: each question, and the text and table rows found for it, are sent to OpenAI. The worker also sends crops of figures, poorly scanned text and doubtful tables, and the text of each document's first pages to read its details. Everything else runs on your machine. The rate limits in `.env` are low by default; raise them to those of your account.
 
-The API is at http://localhost:8000, with its documentation at `/docs`. MLflow shows how each answer was made at http://localhost:55000. Until sign-in is added, requests identify the user with an `X-User-Id` header. Do not expose it beyond your own machine.
+The API is at http://localhost:8000, with its documentation at `/docs`. MLflow shows how each answer was made at http://localhost:55000.
+
+Every request needs a Keycloak access token (`Authorization: Bearer ...`). Keycloak runs at http://localhost:58080 with the `docchat` realm from [keycloak/docchat-realm.json](keycloak/docchat-realm.json); its admin console signs in as `admin` with `KEYCLOAK_ADMIN_PASSWORD`. Users signing in through the browser get the `user` role; give `admin` to see usage. Scripts can sign in as the `docchat-evaluation` client:
+
+```sh
+curl -s http://localhost:58080/realms/docchat/protocol/openid-connect/token \
+  -d grant_type=client_credentials -d client_id=docchat-evaluation \
+  -d client_secret="$KEYCLOAK_EVALUATION_SECRET" | jq -r .access_token
+```
+
+The MCP server is at http://localhost:58003/mcp. It accepts only tokens issued for it, which the `ai` service obtains for each question.
 
 ## Develop
 
 Requires [uv](https://docs.astral.sh/uv/).
 
 ```sh
-docker compose up -d --wait postgres redis storage qdrant mlflow
+docker compose up -d --wait postgres redis storage qdrant mlflow keycloak
 uv sync
 uv run docling-tools models download --output-dir data/models layout tableformer rapidocr
 PLAYWRIGHT_BROWSERS_PATH=data/browsers uv run playwright install --only-shell chromium
@@ -33,6 +43,7 @@ uv run python -m docchat_core.migrate
 
 # Each in its own terminal. The first start of the embedding service downloads its model.
 uv run uvicorn --factory docchat_embedding.main:create_app --port 58001
+uv run uvicorn --factory docchat_mcp.main:create_app --port 58003
 uv run uvicorn --factory docchat_ai.main:create_app --port 58002
 uv run uvicorn --factory docchat_api.main:create_app
 PLAYWRIGHT_BROWSERS_PATH=data/browsers uv run taskiq worker docchat_worker.main:broker --workers 1 --max-async-tasks 1

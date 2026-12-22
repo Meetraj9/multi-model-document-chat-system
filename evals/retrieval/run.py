@@ -16,6 +16,7 @@ import httpx
 from pydantic import BaseModel, TypeAdapter
 
 from evals.documents import load_sources, upload
+from evals.identity import ClientCredentials
 
 HERE = Path(__file__).parent
 QUESTION_SETS = {
@@ -76,13 +77,10 @@ def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("folder", type=Path)
     parser.add_argument("--api", default="http://localhost:8000")
-    parser.add_argument("--user", default="retrieval-evaluation")
     arguments = parser.parse_args()
 
     outcomes: list[Outcome] = []
-    with httpx.Client(
-        base_url=arguments.api, headers={"X-User-Id": arguments.user}, timeout=120
-    ) as client:
+    with httpx.Client(base_url=arguments.api, auth=ClientCredentials(), timeout=120) as client:
         upload(client, arguments.folder, load_sources())
         for name, path in QUESTION_SETS.items():
             questions = TypeAdapter(list[Question]).validate_json(path.read_bytes())

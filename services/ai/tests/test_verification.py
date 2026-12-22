@@ -3,21 +3,22 @@ from uuid import UUID, uuid4
 import pytest
 from docchat_ai.charts import ChartRules
 from docchat_ai.evidence import Evidence, QuerySource, TableSource
-from docchat_ai.library import (
-    DetailSummary,
-    DocumentSummary,
-    LocatedPassage,
-    PageContent,
-    TableContent,
-)
 from docchat_ai.schemas import ProposedAnswer, ProposedCitation, ProposedClaim
-from docchat_ai.sql import QueryLimits, read_parts, run_query
 from docchat_ai.verification import CheckedAnswer, check_answer
 from docchat_core.chunks import ChunkKind
 from docchat_core.content import ElementContent, ElementKind, Region, TableCell, TableGrid
 from docchat_core.conversations import SourceKind
 from docchat_core.documents import DocumentStatus
+from docchat_core.library import (
+    DetailSummary,
+    DocumentSummary,
+    LocatedPassage,
+    PageContent,
+    TableContent,
+    table_rows,
+)
 from docchat_core.search import FoundPassage
+from docchat_core.sql import QueryLimits, read_parts, run_query
 from docchat_core.tables import ColumnKind, TableColumn, TablePlace, TableValue
 
 DOCUMENT = uuid4()
@@ -96,7 +97,7 @@ def check(evidence: Evidence, text: str, *cited: tuple[str, str | None]) -> Chec
 
 def query(evidence: Evidence, sql: str) -> str:
     source = TableSource(table())
-    result = run_query(sql, {"T1": source.as_rows()}, QueryLimits("64MB", 5, 10))
+    result = run_query(sql, {"T1": table_rows(source.table)}, QueryLimits("64MB", 5, 10))
     return evidence.add_query(QuerySource(result, read_parts(sql), [source]))
 
 

@@ -9,8 +9,14 @@ from uuid import uuid4
 
 import pypdfium2 as pdfium
 import pytest
-from httpx import AsyncClient
+from docchat_api.main import create_app
+from docchat_api.settings import ApiSettings
+from docchat_core.database import SessionFactory
+from httpx import ASGITransport, AsyncClient
 from PIL import Image
+
+from .conftest import database_url
+from .identity import Identity
 
 API_URL = os.environ.get("API_URL", "http://127.0.0.1:8000")
 PATHS = ("", "/pages", "/pages/1", "/pages/1/image", "/tables", "/issues", "/events")
@@ -18,10 +24,9 @@ TERMINAL_STATUSES = {"completed", "completed_with_issues", "failed"}
 
 
 @pytest.fixture
-async def client() -> AsyncIterator[AsyncClient]:
-    async with AsyncClient(
-        base_url=API_URL, headers={"X-User-Id": f"user-{uuid4()}"}, timeout=30
-    ) as client:
+async def client(identity: Identity) -> AsyncIterator[AsyncClient]:
+    user = await identity.new_user()
+    async with AsyncClient(base_url=API_URL, headers=user.headers, timeout=30) as client:
         yield client
 
 
@@ -89,9 +94,11 @@ async def test_oversized_file_is_refused(client: AsyncClient) -> None:
     assert response.status_code == 413
 
 
-async def test_users_cannot_see_each_others_documents(client: AsyncClient) -> None:
+async def test_users_cannot_see_each_others_documents(
+    client: AsyncClient, identity: Identity
+) -> None:
     document = await upload_and_wait(client, png_bytes(), "private.png")
-    other = {"X-User-Id": f"user-{uuid4()}"}
+    other = (await identity.new_user()).headers
     response = await client.get(f"/documents/{document['id']}", headers=other)
     missing = await client.get(f"/documents/{uuid4()}", headers=other)
     assert response.status_code == missing.status_code == 404
@@ -208,9 +215,11 @@ async def test_a_deleted_document_is_gone(client: AsyncClient) -> None:
         assert (await client.get(url + path)).status_code == 404
 
 
-async def test_other_users_cannot_reach_any_document_route(client: AsyncClient) -> None:
+async def test_other_users_cannot_reach_any_document_route(
+    client: AsyncClient, identity: Identity
+) -> None:
     url = f"/documents/{(await upload_and_wait(client, pdf_bytes(1), 'a.pdf'))['id']}"
-    other = {"X-User-Id": f"user-{uuid4()}"}
+    other = (await identity.new_user()).headers
     for path in PATHS:
         assert (await client.get(url + path, headers=other)).status_code == 404
     assert (await client.get(f"{url}/tables/{uuid4()}", headers=other)).status_code == 404
@@ -223,7 +232,9 @@ def html_bytes(*paragraphs: str) -> bytes:
     return f"<!doctype html><html>{''.join(f'<p>{p}</p>' for p in paragraphs)}</html>".encode()
 
 
-async def test_a_question_finds_the_passage_that_answers_it(client: AsyncClient) -> None:
+async def test_a_question_finds_the_passage_that_answers_it(
+    client: AsyncClient, identity: Identity
+) -> None:
     pump = await upload_and_wait(
         client, html_bytes("The pump must be oiled every ninety days."), "pump.html"
     )
@@ -236,7 +247,7 @@ async def test_a_question_finds_the_passage_that_answers_it(client: AsyncClient)
     assert "ninety days" in best["text"]
     assert best["regions"]
 
-    other = {"X-User-Id": f"user-{uuid4()}"}
+    other = (await identity.new_user()).headers
     named = {**query, "document_ids": [pump["id"]]}
     for body in (query, named):
         assert (await client.post("/search", json=body, headers=other)).json() == {"passages": []}
@@ -255,14 +266,14 @@ async def test_search_needs_an_identity() -> None:
         assert (await anonymous.post("/search", json={"query": "a"})).status_code == 401
 
 
-async def test_conversations_belong_to_their_user(client: AsyncClient) -> None:
+async def test_conversations_belong_to_their_user(client: AsyncClient, identity: Identity) -> None:
     created = await client.post("/conversations")
     assert created.status_code == 201
     path = f"/conversations/{created.json()['id']}"
     assert (await client.get("/conversations")).json() == {"items": [created.json()], "total": 1}
     assert (await client.get(f"{path}/messages")).json() == []
 
-    other = {"X-User-Id": f"user-{uuid4()}"}
+    other = (await identity.new_user()).headers
     question = {"question": "What is this?"}
     missing = await client.get(f"/conversations/{uuid4()}", headers=other)
     for response in (
@@ -294,3 +305,32 @@ async def test_unknown_messages_are_not_found(client: AsyncClient) -> None:
     ):
         assert response.status_code == 404
         assert response.json()["detail"]["code"] == "message_not_found"
+
+
+async def test_a_question_needs_a_sign_in_that_outlasts_the_answer(
+    client: AsyncClient, identity: Identity
+) -> None:
+    user = await identity.new_user(token_seconds=120)
+    async with AsyncClient(base_url=API_URL, headers=user.headers, timeout=30) as short:
+        path = f"/conversations/{(await short.post('/conversations')).json()['id']}/messages"
+        response = await short.post(path, json={"question": "What is in my documents?"})
+    assert response.status_code == 401
+    assert response.json()["detail"]["code"] == "sign_in_expiring"
+
+
+async def test_upload_is_refused_when_storage_is_unavailable(
+    identity: Identity, sessions: SessionFactory
+) -> None:
+    user = await identity.new_user()
+    app = create_app(
+        ApiSettings(database_url=database_url(sessions), storage_url="http://127.0.0.1:9")
+    )
+    async with (
+        app.router.lifespan_context(app),
+        AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client,
+    ):
+        response = await client.post(
+            "/documents", headers=user.headers, files={"file": ("a.pdf", pdf_bytes(1))}
+        )
+    assert response.status_code == 503
+    assert response.json()["detail"]["code"] == "storage_unavailable"

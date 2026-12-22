@@ -8,15 +8,20 @@ from functools import cached_property
 from typing import Protocol
 from uuid import UUID
 
-import pyarrow as pa
 from docchat_core.content import ElementContent, Region, TableCell, normalised
 from docchat_core.conversations import Citation, QueryResult, SourceKind
+from docchat_core.library import (
+    DocumentSummary,
+    LocatedPassage,
+    PageContent,
+    TableContent,
+    column_names,
+)
 from docchat_core.search import FoundPassage
-from docchat_core.tables import ColumnKind, TablePlace, TableValue
+from docchat_core.sql import QueryParts
+from docchat_core.tables import TablePlace, TableValue
 
-from docchat_ai.library import DocumentSummary, LocatedPassage, PageContent, TableContent
 from docchat_ai.numbers import KnownNumber, PrintedNumber, is_supported, numbers_in, scales_in
-from docchat_ai.sql import QueryParts
 
 _MAX_CITED_CELLS = 24
 _ELLIPSIS = re.compile(r"…|\.{3,}")
@@ -164,55 +169,7 @@ class TableSource:
 
     @cached_property
     def column_names(self) -> list[str]:
-        """Names for SQL, made unique because printed headers often repeat."""
-        names: list[str] = []
-        taken = {"row", "section"}
-        for index, column in enumerate(self.table.columns, start=1):
-            base = " ".join(column.name.split()) or ("label" if index == 1 else f"column {index}")
-            name, copy = base, 2
-            while name.lower() in taken:
-                name, copy = f"{base} ({copy})", copy + 1
-            taken.add(name.lower())
-            names.append(name)
-        return names
-
-    def as_rows(self) -> pa.Table:
-        """One row for each printed row. Cells of a number column that hold no number are null."""
-        rows: dict[int, dict[int, TableValue]] = defaultdict(dict)
-        for value in self.table.values:
-            rows[value.row][value.column] = value
-        cells = [rows[number] for number in sorted(rows)]
-        data = {
-            "row": pa.array(sorted(rows), pa.int32()),
-            "section": pa.array([next(iter(row.values())).section for row in cells], pa.string()),
-        }
-        for index, (name, column) in enumerate(
-            zip(self.column_names, self.table.columns, strict=True)
-        ):
-            values = [row.get(index) for row in cells]
-            data[name] = (
-                pa.array([value.value if value else None for value in values], pa.float64())
-                if column.kind is ColumnKind.NUMBER
-                else pa.array([value.text if value else None for value in values], pa.string())
-            )
-        return pa.table(data)
-
-    def as_cells(self) -> pa.Table:
-        """One row for each cell, with the text as printed."""
-        values = self.table.values
-        return pa.table(
-            {
-                "row": pa.array([value.row for value in values], pa.int32()),
-                "section": pa.array([value.section for value in values], pa.string()),
-                "column": pa.array(
-                    [self.column_names[value.column] for value in values], pa.string()
-                ),
-                "text": pa.array([value.text for value in values], pa.string()),
-                "value": pa.array([value.value for value in values], pa.float64()),
-                "unit": pa.array([value.unit for value in values], pa.string()),
-                "page": pa.array([value.page for value in values], pa.int32()),
-            }
-        )
+        return column_names(self.table)
 
     @cached_property
     def heading(self) -> str:

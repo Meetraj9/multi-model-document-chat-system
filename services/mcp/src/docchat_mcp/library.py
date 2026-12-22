@@ -9,72 +9,27 @@ from uuid import UUID
 from docchat_core.chunks import ChunkKind
 from docchat_core.content import ElementContent, ElementKind
 from docchat_core.database import SessionFactory
-from docchat_core.documents import Document, DocumentDetail, DocumentStatus, Element, Table
+from docchat_core.documents import Document, DocumentDetail, Element, Table
 from docchat_core.index import ChunkIndex
-from docchat_core.search import FoundPassage, search_passages
+from docchat_core.library import (
+    READY,
+    DetailSummary,
+    DocumentSummary,
+    LocatedPassage,
+    PageContent,
+    TableContent,
+    TableSummary,
+)
+from docchat_core.search import search_passages
 from docchat_core.storage import FileStorage
-from docchat_core.tables import TableColumn, TableFlag, TablePlace, TableValue, read_table
-from pydantic import BaseModel, ConfigDict
+from docchat_core.tables import read_table
 from sqlalchemy import select, tuple_
 
-READY = (DocumentStatus.COMPLETED, DocumentStatus.COMPLETED_WITH_ISSUES)
 _OPENING_CHARACTERS = 300
 
 
 class NotFoundError(Exception):
     pass
-
-
-class DetailSummary(BaseModel):
-    model_config = ConfigDict(from_attributes=True)
-
-    name: str
-    value: str
-    page: int
-
-
-class DocumentSummary(BaseModel):
-    id: UUID
-    filename: str
-    status: DocumentStatus
-    page_count: int | None
-    # The first words of the document, which usually say what it is.
-    opening: str
-    # Facts such as its title and dates, each as printed on a page.
-    details: list[DetailSummary]
-
-
-class TableSummary(BaseModel):
-    model_config = ConfigDict(from_attributes=True)
-
-    id: UUID
-    title: str | None
-    context: str | None
-    columns: list[TableColumn]
-    places: list[TablePlace]
-    row_count: int
-    scale: int | None
-    flags: list[TableFlag]
-
-
-class TableContent(TableSummary):
-    document_id: UUID
-    filename: str
-    values: list[TableValue]
-
-
-class PageContent(BaseModel):
-    document_id: UUID
-    filename: str
-    page: int
-    elements: list[ElementContent]
-    tables: list[TableSummary]
-
-
-class LocatedPassage(BaseModel):
-    passage: FoundPassage
-    # The parts of the page that the passage was made from, so that a quote can be located.
-    elements: list[ElementContent]
 
 
 @dataclass(frozen=True)

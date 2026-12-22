@@ -31,6 +31,7 @@ from pydantic_settings import BaseSettings, SettingsConfigDict
 
 from evals.answers.checks import CitedPlace, Question, check, states
 from evals.documents import load_sources, upload
+from evals.identity import ClientCredentials
 
 QUESTIONS = Path(__file__).parent / "questions.json"
 REPORTS = Path(__file__).parents[2] / "data" / "evaluation" / "reports"
@@ -71,7 +72,6 @@ class EvaluationSettings(BaseSettings):
     model_config = SettingsConfigDict(env_file=".env", env_prefix="EVAL_", extra="ignore")
 
     api_url: str = "http://localhost:8000"
-    user_id: str = "retrieval-evaluation"
     judge_model: str = "openai:/gpt-6-luna"
     experiment: str = "docchat-evaluation"
     workers: int = 5
@@ -184,9 +184,7 @@ def main() -> None:
 
 
 def _client(settings: EvaluationSettings) -> httpx.Client:
-    return httpx.Client(
-        base_url=settings.api_url, headers={"X-User-Id": settings.user_id}, timeout=60
-    )
+    return httpx.Client(base_url=settings.api_url, auth=ClientCredentials(), timeout=60)
 
 
 def _dataset(settings: EvaluationSettings, questions: list[Question]) -> Any:

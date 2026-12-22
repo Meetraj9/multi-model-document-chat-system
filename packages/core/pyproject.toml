@@ -17,6 +17,8 @@ dependencies = [
 [project.optional-dependencies]
 tracing = ["mlflow-tracing>=3.19"]
 models = ["langchain-openai>=1.8"]
+auth = ["pyjwt[crypto]>=2.15"]
+sql = ["duckdb>=2.0"]
 
 [build-system]
 requires = ["uv_build>=0.7.15,<1"]

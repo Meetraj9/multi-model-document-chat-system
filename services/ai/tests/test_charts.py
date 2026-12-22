@@ -2,7 +2,7 @@ import pytest
 from docchat_ai.charts import ChartRules, build_chart
 from docchat_ai.evidence import CitationError, Evidence, QuerySource
 from docchat_ai.schemas import ProposedChart
-from docchat_ai.sql import QueryLimits, read_parts, run_query
+from docchat_core.sql import QueryLimits, read_parts, run_query
 
 RULES = ChartRules("https://example.org/vega-lite.json", max_points=3)
 SQL = "SELECT * FROM (VALUES (2023, 'a.b', 420.0), (2024, 'a.b', 525.0)) AS t(year, metal, tonnes)"

@@ -2,7 +2,7 @@ from datetime import timedelta
 from typing import Literal
 
 from docchat_core.settings import CoreSettings
-from pydantic import SecretStr
+from pydantic import Field, SecretStr
 
 
 class AiSettings(CoreSettings):
@@ -48,7 +48,13 @@ class AiSettings(CoreSettings):
     sample_rows: int = 8
 
     query_max_tables: int = 8
-    query_max_rows: int = 200
-    query_timeout_seconds: float = 10
-    query_memory_limit: str = "128MB"
-    max_concurrent_queries: int = 8
+
+    # The tools run on the MCP server. This service exchanges the user's token for one issued
+    # to that server, with these scopes.
+    mcp_url: str = "http://localhost:58003/mcp"
+    mcp_timeout_seconds: float = 60
+    mcp_scopes: list[str] = Field(default_factory=lambda: ["documents:read"])
+    auth_token_url: str = "http://localhost:58080/realms/docchat/protocol/openid-connect/token"  # noqa: S105
+    auth_client_id: str = "docchat-ai"
+    auth_client_secret: SecretStr
+    auth_timeout_seconds: float = 10

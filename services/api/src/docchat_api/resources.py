@@ -1,5 +1,6 @@
 from dataclasses import dataclass
 
+from docchat_core.auth import TokenVerifier
 from docchat_core.database import SessionFactory
 from docchat_core.events import AnswerEvents, IngestionEvents
 from docchat_core.index import ChunkIndex
@@ -20,3 +21,4 @@ class Resources:
     index: ChunkIndex
     answers: AnswerEvents
     ai: AiClient
+    verifier: TokenVerifier

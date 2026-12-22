@@ -50,6 +50,7 @@ async def resources(
         events=cast(Any, None),
         index=cast(Any, None),
         answers=cast(Any, None),
+        verifier=cast(Any, None),
         ai=cast(Any, StartedRuns()),
     )
 
@@ -110,7 +111,8 @@ async def test_simultaneous_questions_cannot_pass_the_limit_together(resources: 
     owner = uuid4().hex
     asked = [await conversations.create_conversation(resources, owner_id=owner) for _ in range(3)]
     results = await asyncio.gather(
-        *(conversations.ask(resources, item, "Why?") for item in asked), return_exceptions=True
+        *(conversations.ask(resources, item, "Why?", "unused") for item in asked),
+        return_exceptions=True,
     )
     refused = [item for item in results if isinstance(item, LimitReachedError)]
     assert [item.code for item in refused] == ["daily_question_limit_reached"]
@@ -124,7 +126,7 @@ async def test_a_question_that_never_started_is_not_counted(resources: Resources
     unavailable = replace(resources, ai=ai)
     conversation = await conversations.create_conversation(unavailable, owner_id=owner)
     with pytest.raises(AiUnavailableError):
-        await conversations.ask(unavailable, conversation, "Why?")
+        await conversations.ask(unavailable, conversation, "Why?", "unused")
     await ai.close()
     assert await usage_rows(resources, owner) == 0
 
@@ -139,7 +141,7 @@ async def test_the_token_limit_says_when_it_frees_up(resources: Resources) -> No
             ]
         )
     with pytest.raises(LimitReachedError) as refused:
-        await conversations.ask(resources, conversation, "Why?")
+        await conversations.ask(resources, conversation, "Why?", "unused")
     async with resources.sessions() as session:
         first = await session.scalar(
             select(func.min(TokenUsage.created_at)).where(TokenUsage.owner_id == owner)

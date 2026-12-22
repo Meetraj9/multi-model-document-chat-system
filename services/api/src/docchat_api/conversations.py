@@ -78,7 +78,9 @@ async def delete_conversation(resources: Resources, conversation_id: UUID) -> No
         await session.execute(delete(Conversation).where(Conversation.id == conversation_id))
 
 
-async def ask(resources: Resources, conversation: Conversation, question: str) -> Message:
+async def ask(
+    resources: Resources, conversation: Conversation, question: str, user_token: str
+) -> Message:
     """Stores the question and hands it to the AI service, which answers in the background."""
     owner_id = conversation.owner_id
     message = Message(id=uuid4(), conversation_id=conversation.id, question=question)
@@ -103,7 +105,7 @@ async def ask(resources: Resources, conversation: Conversation, question: str) -
     except IntegrityError as error:
         raise AlreadyAnsweringError from error
     try:
-        await resources.ai.start_run(message.id)
+        await resources.ai.start_run(message.id, user_token)
     except AiUnavailableError:
         await _finish_queued(resources, message.id)
         raise

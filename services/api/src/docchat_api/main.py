@@ -1,6 +1,7 @@
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 
+from docchat_core.auth import TokenVerifier
 from docchat_core.database import create_engine, create_session_factory
 from docchat_core.embedding import EmbeddingClient
 from docchat_core.events import AnswerEvents, IngestionEvents
@@ -34,6 +35,7 @@ def create_app(settings: ApiSettings | None = None) -> FastAPI:
         embedder = EmbeddingClient(settings.embedding_url, settings.embedding_timeout_seconds)
         index = ChunkIndex.connect(settings, embedder)
         ai = AiClient(settings.ai_url, settings.ai_timeout_seconds)
+        verifier = TokenVerifier(settings, settings.auth_audience)
         app.state.resources = Resources(
             settings=settings,
             sessions=create_session_factory(engine),
@@ -43,8 +45,10 @@ def create_app(settings: ApiSettings | None = None) -> FastAPI:
             index=index,
             answers=AnswerEvents(redis),
             ai=ai,
+            verifier=verifier,
         )
         yield
+        await verifier.close()
         await ai.close()
         await broker.shutdown()
         await redis.aclose()

@@ -1,12 +1,17 @@
+import logging
 from typing import Annotated
 from uuid import UUID
 
+from docchat_core.auth import AuthUnavailableError, Identity, InvalidTokenError
 from docchat_core.documents import Document
-from fastapi import Depends, Header, Request, status
+from fastapi import Depends, HTTPException, Request, status
+from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 
 from docchat_api import documents
 from docchat_api.errors import api_error
 from docchat_api.resources import Resources
+
+logger = logging.getLogger(__name__)
 
 
 def get_resources(request: Request) -> Resources:
@@ -17,13 +22,38 @@ def get_resources(request: Request) -> Resources:
 ResourcesDep = Annotated[Resources, Depends(get_resources)]
 
 
-def get_current_user(
+_bearer = HTTPBearer(auto_error=False, description="An access token from the identity provider.")
+
+
+async def get_identity(
     resources: ResourcesDep,
-    x_user_id: Annotated[str | None, Header(min_length=1, max_length=255)] = None,
-) -> str:
-    if not resources.settings.dev_auth_enabled or x_user_id is None:
-        raise api_error(status.HTTP_401_UNAUTHORIZED, "unauthenticated", "Sign-in is required.")
-    return x_user_id
+    credentials: Annotated[HTTPAuthorizationCredentials | None, Depends(_bearer)],
+) -> Identity:
+    if credentials is None:
+        raise _unauthenticated("Sign-in is required.", 'Bearer realm="docchat"')
+    try:
+        identity = await resources.verifier.verify(credentials.credentials)
+    except InvalidTokenError as error:
+        raise _unauthenticated(str(error), 'Bearer error="invalid_token"') from error
+    except AuthUnavailableError as error:
+        logger.exception("Could not check a token")
+        raise api_error(
+            status.HTTP_503_SERVICE_UNAVAILABLE,
+            "sign_in_unavailable",
+            "Sign-in cannot be checked right now. Try again shortly.",
+        ) from error
+    if resources.settings.auth_user_role not in identity.roles:
+        raise api_error(
+            status.HTTP_403_FORBIDDEN, "forbidden", "This account may not use documents."
+        )
+    return identity
+
+
+CurrentIdentity = Annotated[Identity, Depends(get_identity)]
+
+
+def get_current_user(identity: CurrentIdentity) -> str:
+    return identity.subject
 
 
 CurrentUser = Annotated[str, Depends(get_current_user)]
@@ -41,3 +71,12 @@ async def get_owned_document(
 
 
 OwnedDocument = Annotated[Document, Depends(get_owned_document)]
+
+
+def _unauthenticated(message: str, challenge: str) -> HTTPException:
+    return api_error(
+        status.HTTP_401_UNAUTHORIZED,
+        "unauthenticated",
+        message,
+        headers={"WWW-Authenticate": challenge},
+    )

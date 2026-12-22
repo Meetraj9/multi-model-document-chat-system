@@ -12,7 +12,8 @@ browser -> api -> Redis queue -> ingestion workers -> Postgres, file storage, Qd
                     +--> LLM provider
 
 SSE: workers and ai write events to Redis Streams; api relays them.
-MLflow receives traces from the workers, ai and mcp.
+MLflow receives traces from the workers and ai. Tool calls appear in ai's trace.
+Keycloak signs users in and issues the tokens every service checks.
 ```
 
 | Service | Owns | Scales on |
@@ -20,7 +21,7 @@ MLflow receives traces from the workers, ai and mcp.
 | `api` | sign-in checks, uploads, library, chat endpoints, SSE relay | connections |
 | `ai` | agent loop, guardrail, citation verification | concurrent runs (I/O bound) |
 | `worker` | parsing, OCR, chunking, embedding | queue depth (CPU and memory bound) |
-| `mcp` | retrieval and table tools | tool calls |
+| `mcp` | retrieval, table and usage tools, and the data access behind them | tool calls |
 | `embedding` | the shared embedding model | texts to embed |
 
 **Why split it this way.** Parsing is heavy on CPU and memory, while chat mostly waits on the network. In one process a large upload would slow every conversation. Splitting further, for example a service each for chunking and embedding, adds network calls without a scaling benefit. Our own services live in one uv workspace and share a small package of Pydantic models.
@@ -165,7 +166,7 @@ The agent finds the card, then queries the Parquet file by `table_id`. Markdown 
 
 ## 5. Table analysis: SQL through DuckDB
 
-DuckDB runs inside the process that holds the tools: `ai` now, `mcp` from phase 8. It is not a database server and holds nothing between requests: each query loads only the tables it needs, runs, and is discarded. Memory therefore follows the number of queries running at once, not the number of users or stored tables.
+DuckDB runs inside `mcp`, the process that holds the tools. It is not a database server and holds nothing between requests: each query loads only the tables it needs, runs, and is discarded. Memory therefore follows the number of queries running at once, not the number of users or stored tables.
 
 Measured with 2,000 generated tables of 8 to 60 rows:
 
@@ -240,7 +241,7 @@ LangChain `create_agent` on LangGraph. The API stores a question and hands it to
 
 **Two graphs.** An outer graph holds the conversation in Postgres through `AsyncPostgresSaver`; an inner agent is created for each question and discarded. Only questions and verified answers are kept, never the text the tools returned. This keeps later turns small, and a deleted document does not live on in a checkpoint. The cost is that a follow-up question searches again. Older turns are summarised beyond a set size.
 
-**Tools**: list documents, search documents, get page, describe table, query tables. They are plain typed functions, so phase 8 can expose them through MCP. The user id is fixed in code and is not an argument. The model sees short ids (D1, S3, T4, Q2) that are valid for one question, so it cannot name a source it was not given. A question about several documents or periods is split into one search per fact, each limited to the document that holds it (measured in section 6).
+**Tools**: list documents, search documents, get page, describe table, query tables. They are served by `mcp` (section 9). The user id comes from the verified token and is not an argument. The model sees short ids (D1, S3, T4, Q2) that are valid for one question, so it cannot name a source it was not given. A question about several documents or periods is split into one search per fact, each limited to the document that holds it (measured in section 6).
 
 A run has a fixed number of model calls, and on the last one the model must answer with what it has.
 
@@ -289,14 +290,60 @@ On 15 questions about other kinds of document, 14 cited the expected page. The o
 
 ## 9. MCP and authorization
 
-Added in phase 8 of `docs/PLAN.md`; until then the agent calls the same tools as plain functions. Official `mcp` SDK 2.4 over Streamable HTTP, protocol version 2026-07-28.
+Official `mcp` SDK 2.4 over Streamable HTTP. Keycloak 26 signs users in and issues tokens; the API and the MCP server only verify them, against Keycloak's published keys.
 
-- The MCP server only verifies tokens. A separate identity provider signs users in and issues them, as the specification and SDK expect.
-- Tokens must be issued for this server (audience check). The user's API token is not passed through; `ai` obtains a separate one for the MCP server.
-- The agent connects through LangChain's own MCP support. `langchain-mcp-adapters` still requires MCP SDK 1.x and would force a downgrade.
-- Our own client is pre-registered. Client ID Metadata Documents are preferred for unknown clients; Dynamic Client Registration is deprecated.
-- Roles: `user` can search and analyse their own documents, `admin` can also see operational data. Scopes are enforced per tool.
-- **Keycloak** handles sign-in, roles and tokens. Its own MCP guide still marks resource indicators (RFC 8707) and Client ID Metadata Documents as experimental. We do not depend on either: our client is pre-registered, and a client scope with an audience mapper ties tokens to the MCP server. Third-party MCP clients would need those features enabled.
+```
+browser --token for docchat-api--> api --same token--> ai --token exchange--> Keycloak
+                                                       |
+                                                       +--token for docchat-mcp--> mcp
+```
+
+**Realm.** `keycloak/docchat-realm.json` is imported at start. Secrets and URLs in it are `${...}` placeholders filled from `.env`. Clients:
+
+| Client | Kind | Used for |
+|---|---|---|
+| `docchat-web` | public, PKCE | browser sign-in (phase 9) |
+| `docchat-ai` | confidential | exchanging a user's token for an MCP token |
+| `docchat-evaluation` | confidential, service account | the evaluation runners |
+
+Roles: `user` (given to everyone by default) and `admin`. The API refuses a token without `user`.
+
+**Audiences.** A token for the API carries the audience `docchat-api`, and also `docchat-ai`, because Keycloak only lets a client exchange a token issued for it. The MCP server accepts only `docchat-mcp`, so an API token sent to it is refused, and an MCP token cannot call the API.
+
+**Token exchange.** `ai` receives the user's token from the API with each run, exchanges it once (Keycloak's standard token exchange, RFC 8693) for a token with audience `docchat-mcp`, and keeps one MCP session for the run. The user's token is never sent to the MCP server. Before using the new token, `ai` checks that its subject is the owner of the question; a token for another user ends the run with `sign_in_expired`.
+
+**Scopes and roles per tool.**
+
+| Tool | Needs |
+|---|---|
+| list documents, search, get page, get table, query tables | scope `documents:read` |
+| usage report | scope `usage:read` and role `admin` |
+
+`usage:read` is mapped to the `admin` role in Keycloak, so a user's exchanged token never contains it; the server also checks the role. Every tool reads the user id from the verified token and filters by it.
+
+**Token lifetime.** An exchanged token never outlives the token it came from, and the SDK gives the client no readable reason when a call is refused mid-run. So tokens last 15 minutes, the API refuses a question with `sign_in_expiring` when the token has less than `QUESTION_TOKEN_SECONDS` (330 s) left, and `ai` refuses a run whose MCP token would expire before the run timeout. A token never expires during an answer.
+
+**Failures.**
+
+| Case | Result |
+|---|---|
+| no token, expired, wrong issuer, wrong audience, bad signature | 401 with a `WWW-Authenticate` challenge |
+| valid token without the `user` role | 403 from the API |
+| tool called without its scope or role | tool error, nothing returned |
+| Keycloak cannot be reached | 503 from the API and the MCP server when checking a token; a run that cannot exchange its token fails with `sign_in_unavailable` |
+| exchange refused | run fails with `sign_in_expired` |
+| MCP server unreachable | run fails with `search_unavailable` |
+
+Signing keys are cached; an unknown key id triggers at most one fetch per `AUTH_KEYS_REFRESH_SECONDS`, so forged tokens cannot make the service call Keycloak on every request.
+
+**MCP server details.** Stateless HTTP with JSON responses, so any replica can serve any call. The server publishes its protected-resource metadata and checks that each token was issued for its own URL (`PUBLIC_URL`). Host headers are checked against `ALLOWED_HOSTS`. Tool results are typed models returned as structured content.
+
+**Why these choices.**
+
+- The agent connects through LangChain's own MCP support (`langchain[mcp]`, which uses FastMCP's client). It is marked beta. `langchain-mcp-adapters` still requires MCP SDK 1.x and would force a downgrade.
+- Keycloak's MCP guide still marks resource indicators (RFC 8707) and Client ID Metadata Documents as experimental. We use neither: our clients are pre-registered, and an audience mapper ties tokens to the MCP server. Third-party MCP clients would need those features enabled.
+- Token exchange instead of client credentials: an MCP token obtained by `ai` for itself would not name the user, and the user id would have to be passed as an argument the model could change.
+- Integration tests create real users in Keycloak as service-account clients through its admin API, so every failure case runs against the real server.
 
 ## 10. Models
 

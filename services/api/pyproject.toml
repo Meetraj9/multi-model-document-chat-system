@@ -3,7 +3,7 @@ name = "docchat-api"
 version = "0.1.0"
 requires-python = ">=3.13,<3.14"
 dependencies = [
-    "docchat-core",
+    "docchat-core[auth]",
     "fastapi>=0.168",
     "python-multipart",
     "uvicorn>=0.58",

@@ -8,6 +8,7 @@ from typing import Any
 from uuid import UUID
 
 import openai
+from docchat_core.auth import AuthUnavailableError
 from docchat_core.conversations import (
     ACTIVE_MESSAGE_STATUSES,
     Conversation,
@@ -37,9 +38,9 @@ from sqlalchemy import func, select, update
 from sqlalchemy.dialects.postgresql import insert
 
 from docchat_ai.agent import ConversationState, NoAnswerError, VerifiedAnswer
-from docchat_ai.library import Library
 from docchat_ai.settings import AiSettings
-from docchat_ai.toolset import SourceUnavailableError, Toolset
+from docchat_ai.tools import SignInExpiredError, ToolsConnector, ToolsUnavailableError
+from docchat_ai.toolset import Toolset
 
 logger = logging.getLogger(__name__)
 
@@ -56,9 +57,16 @@ _FAILURES: dict[type[Exception], ErrorEvent] = {
     openai.OpenAIError: ErrorEvent(
         code="model_unavailable", message="The language model did not respond. Try again shortly."
     ),
-    SourceUnavailableError: ErrorEvent(
+    ToolsUnavailableError: ErrorEvent(
         code="search_unavailable",
         message="Your documents cannot be searched right now. Try again shortly.",
+    ),
+    SignInExpiredError: ErrorEvent(
+        code="sign_in_expired", message="Your sign-in has expired. Sign in and ask again."
+    ),
+    AuthUnavailableError: ErrorEvent(
+        code="sign_in_unavailable",
+        message="Sign-in cannot be checked right now. Try again shortly.",
     ),
     StructuredOutputError: _INVALID,
     NoAnswerError: _INVALID,
@@ -80,7 +88,7 @@ class Runs:
 
     settings: AiSettings
     sessions: SessionFactory
-    library: Library
+    tools: ToolsConnector
     events: AnswerEvents
     limiter: SharedRateLimiter
     conversation: CompiledStateGraph[ConversationState, Toolset, Any, Any]
@@ -89,14 +97,13 @@ class Runs:
 
     def __post_init__(self) -> None:
         self._slots = asyncio.Semaphore(self.settings.max_concurrent_runs)
-        self._query_slots = asyncio.Semaphore(self.settings.max_concurrent_queries)
 
-    async def start(self, message_id: UUID) -> bool:
+    async def start(self, message_id: UUID, user_token: str) -> bool:
         """Returns False if there is no such question waiting."""
         claimed = await self._claim(message_id)
         if claimed is None:
             return False
-        task = asyncio.create_task(self._run(*claimed))
+        task = asyncio.create_task(self._run(*claimed, user_token))
         self._tasks.add(task)
         task.add_done_callback(self._tasks.discard)
         return True
@@ -127,10 +134,10 @@ class Runs:
             task.cancel()
         await asyncio.gather(*self._tasks, return_exceptions=True)
 
-    async def _run(self, message: Message, owner_id: str) -> None:
+    async def _run(self, message: Message, owner_id: str, user_token: str) -> None:
         started = time.monotonic()
         counter = TokenCounter(self.limiter)
-        work = asyncio.create_task(self._answer(message, owner_id, counter))
+        work = asyncio.create_task(self._answer(message, owner_id, user_token, counter))
         heartbeat = asyncio.create_task(self._keep_alive(message.id, work.cancel))
         verified: VerifiedAnswer | None = None
         failure: ErrorEvent | None = None
@@ -154,15 +161,20 @@ class Runs:
         await self._save(message.id, owner_id, verified, failure, usage)
 
     async def _answer(
-        self, message: Message, owner_id: str, counter: TokenCounter
+        self, message: Message, owner_id: str, user_token: str, counter: TokenCounter
     ) -> VerifiedAnswer:
-        toolset = Toolset(
-            user_id=owner_id,
-            library=self.library,
-            settings=self.settings,
-            notify=lambda event: self.events.publish(message.id, event),
-            query_slots=self._query_slots,
-        )
+        token = await self.tools.exchange(user_token, owner_id)
+        async with self.tools.connect(token) as library:
+            toolset = Toolset(
+                library=library,
+                settings=self.settings,
+                notify=lambda event: self.events.publish(message.id, event),
+            )
+            return await self._converse(message, owner_id, toolset, counter)
+
+    async def _converse(
+        self, message: Message, owner_id: str, toolset: Toolset, counter: TokenCounter
+    ) -> VerifiedAnswer:
         config = RunnableConfig(
             configurable={"thread_id": str(message.conversation_id)}, callbacks=[counter]
         )

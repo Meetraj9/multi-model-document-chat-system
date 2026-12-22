@@ -6,30 +6,26 @@ from dataclasses import dataclass, field
 
 from docchat_core.chunks import ChunkKind
 from docchat_core.documents import DocumentStatus
-from docchat_core.embedding import EmbeddingError
 from docchat_core.events import AnswerStage, StatusEvent
-from docchat_core.index import SearchIndexError
-from docchat_core.storage import StorageError
+from docchat_core.library import READY, TableSummary
+from docchat_core.sql import quoted, read_parts
 from docchat_core.tables import ColumnKind
 from langchain_core.tools import BaseTool, StructuredTool, ToolException
 
 from docchat_ai.evidence import Evidence, QuerySource, TableSource, element_text
-from docchat_ai.library import READY, Library, NotFoundError, TableSummary
 from docchat_ai.settings import AiSettings
-from docchat_ai.sql import QueryError, QueryLimits, quoted, read_parts, run_query
+from docchat_ai.tools import DocumentTools, ToolCallError
 
 type Notify = Callable[[StatusEvent], Awaitable[None]]
 
 
 @dataclass
 class Toolset:
-    """The tools of one question. The user id is fixed here and is not an argument of any tool."""
+    """The tools of one question. The user is fixed by the token behind them, never an argument."""
 
-    user_id: str
-    library: Library
+    library: DocumentTools
     settings: AiSettings
     notify: Notify
-    query_slots: asyncio.Semaphore
     evidence: Evidence = field(default_factory=Evidence)
 
     def tools(self) -> list[BaseTool]:
@@ -55,7 +51,7 @@ class Toolset:
         dates with the page that prints them, and first words."""
         await self._report(AnswerStage.SEARCHING)
         lines = []
-        for document in await self.library.list_documents(user_id=self.user_id):
+        for document in await self.library.list_documents():
             if document.status in READY:
                 source_id = self.evidence.add_document(document)
                 details = "; ".join(
@@ -96,16 +92,12 @@ class Toolset:
                 if document_id is None:
                     raise ToolException(_unknown(source_id, "list_documents"))
                 document_ids.append(document_id)
-        try:
-            found = await self.library.search(
-                user_id=self.user_id,
-                query=query,
-                document_ids=document_ids,
-                kinds=kinds,
-                limit=self.settings.search_result_limit,
-            )
-        except (EmbeddingError, SearchIndexError) as error:
-            raise SourceUnavailableError from error
+        found = await self.library.search(
+            query=query,
+            document_ids=document_ids,
+            kinds=kinds,
+            limit=self.settings.search_result_limit,
+        )
         results = []
         for located in found:
             passage = located.passage
@@ -135,10 +127,8 @@ class Toolset:
             raise ToolException(_unknown(document, "list_documents"))
         await self._report(AnswerStage.READING, f"page {page}")
         try:
-            content = await self.library.get_page(
-                user_id=self.user_id, document_id=document_id, page=page
-            )
-        except NotFoundError as error:
+            content = await self.library.get_page(document_id=document_id, page=page)
+        except ToolCallError as error:
             raise ToolException(str(error)) from error
         source_id = self.evidence.add_page(content)
         text = "\n".join(element_text(element) for element in content.elements)
@@ -193,21 +183,14 @@ class Toolset:
             raise ToolException(f"Use at most {self.settings.query_max_tables} tables.")
         await self._report(AnswerStage.CALCULATING)
         sources = {source_id: await self._table(source_id) for source_id in dict.fromkeys(tables)}
-        data = {}
-        for source_id, source in sources.items():
-            data[source_id] = source.as_rows()
-            data[f"{source_id}_cells"] = source.as_cells()
-        limits = QueryLimits(
-            memory=self.settings.query_memory_limit,
-            seconds=self.settings.query_timeout_seconds,
-            rows=self.settings.query_max_rows,
-        )
         try:
-            async with self.query_slots:
-                result = await asyncio.to_thread(run_query, sql, data, limits)
-            parts = await asyncio.to_thread(read_parts, sql)
-        except QueryError as error:
+            result = await self.library.query(
+                tables={source_id: source.table.id for source_id, source in sources.items()},
+                sql=sql,
+            )
+        except ToolCallError as error:
             raise ToolException(str(error)) from error
+        parts = await asyncio.to_thread(read_parts, sql)
         source_id = self.evidence.add_query(QuerySource(result, parts, list(sources.values())))
         rows = "\n".join(" | ".join(str(value) for value in row) for row in result.rows)
         more = "\nThere are more rows than these." if result.truncated else ""
@@ -230,19 +213,13 @@ class Toolset:
         if table_id is None:
             raise ToolException(_unknown(source_id, "search_documents or get_page"))
         try:
-            table = await self.library.get_table(user_id=self.user_id, table_id=table_id)
-        except NotFoundError as error:
+            table = await self.library.get_table(table_id=table_id)
+        except ToolCallError as error:
             raise ToolException(str(error)) from error
-        except StorageError as error:
-            raise SourceUnavailableError from error
         return self.evidence.add_table(table)
 
     async def _report(self, stage: AnswerStage, detail: str | None = None) -> None:
         await self.notify(StatusEvent(stage=stage, detail=detail))
-
-
-class SourceUnavailableError(Exception):
-    """A service that the tools need is down, which the model cannot work around."""
 
 
 def _unknown(source_id: str, tool: str) -> str:

@@ -13,7 +13,7 @@ Phases 1 to 6 form the **baseline**: upload a document, ask a question, get a ve
 | 5 | Cited answers | Streaming, verified answers across documents, or a refusal | Done |
 | 6 | Evaluation | Automated pass/fail report. **Baseline complete** | Done |
 | 7 | Backend additions | Guardrail, charts, limits, better handling of poor scans and figures | Done |
-| 8 | MCP and sign-in | Tools behind MCP, with Keycloak OAuth and roles | |
+| 8 | MCP and sign-in | Tools behind MCP, with Keycloak OAuth and roles | Done; evaluation not rerun behind MCP |
 | 9 | Frontend | Document library and split-screen chat | |
 | 10 | Scale and hosting | Measured scaling behaviour and a deployment | |
 
@@ -77,7 +77,7 @@ compose.yaml
 6. A periodic sweep that requeues documents whose job was lost or whose worker died, and gives up after a set number of attempts.
 7. Compose: Postgres, Redis, SeaweedFS, a one-shot migration job, API and worker. Ports are bound to localhost only.
 
-**Identity until phase 8.** Requests carry an `X-User-Id` header. It is accepted only when `DEV_AUTH_ENABLED=true`; otherwise every request is refused. All code depends on one `current_user` function, so phase 8 replaces that function only. This is not security, and the app must not be exposed while it is on.
+**Identity.** All code depends on one `current_user` function. Until phase 8 it read a development header; since phase 8 it reads the verified Keycloak token.
 
 **Failure cases**
 
