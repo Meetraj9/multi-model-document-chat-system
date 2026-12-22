@@ -16,11 +16,13 @@ cp .env.example .env    # then set OPENAI_API_KEY
 docker compose up --build
 ```
 
-Answers use an OpenAI model: each question, and the text and table rows found for it, are sent to OpenAI. The worker also sends crops of figures, poorly scanned text and doubtful tables, and the text of each document's first pages to read its details. Everything else runs on your machine. The rate limits in `.env` are low by default; raise them to those of your account.
+Answers use an OpenAI model: each question, and the text and table rows found for it, are sent to OpenAI. The worker also sends the text of each document's first pages, to read its details. Figures, poorly scanned text and doubtful tables are listed as issues, and crops of them are sent only when you ask for them to be read; the cost is shown before you confirm and recorded after. Everything else runs on your machine. The rate limits in `.env` are low by default; raise them to those of your account. On a machine with more cores, raise `PARSER_PROCESSES` in `.env`, with 2 GB of `WORKER_MEMORY` for each.
+
+Open http://localhost:58000 and sign in. Accounts are created in Keycloak's admin console (Users, then Add user, then Credentials). To reach the application from another device, point a tunnel or proxy at port 58000, set `SITE_URL` to its address and import the realm again (see section 14 of the architecture).
 
 The API is at http://localhost:8000, with its documentation at `/docs`. MLflow shows how each answer was made at http://localhost:55000.
 
-Every request needs a Keycloak access token (`Authorization: Bearer ...`). Keycloak runs at http://localhost:58080 with the `docchat` realm from [keycloak/docchat-realm.json](keycloak/docchat-realm.json); its admin console signs in as `admin` with `KEYCLOAK_ADMIN_PASSWORD`. Users signing in through the browser get the `user` role; give `admin` to see usage. Scripts can sign in as the `docchat-evaluation` client:
+Every API request needs a Keycloak access token (`Authorization: Bearer ...`); the web application adds it for signed-in users. Keycloak runs the `docchat` realm from [keycloak/docchat-realm.json](keycloak/docchat-realm.json). Its admin console, at http://localhost:58080, signs in as `admin` with `KEYCLOAK_ADMIN_PASSWORD`. Users signing in through the browser get the `user` role; give `admin` to see usage. Scripts can sign in as the `docchat-evaluation` client:
 
 ```sh
 curl -s http://localhost:58080/realms/docchat/protocol/openid-connect/token \
@@ -52,6 +54,17 @@ uv run ruff check && uv run mypy && uv run pytest
 ```
 
 Integration tests need the API, worker and embedding service running. They use a scripted model, so they cost nothing and need no key.
+
+The web application needs Node 24. Put the variables read in [web/lib/server/settings.ts](web/lib/server/settings.ts) in `web/.env.local`, pointing at the services on this machine (API on port 8000, Keycloak discovery on port 58080, Redis database 1), start the site proxy with `WEB_UPSTREAM=host.docker.internal:3000 docker compose up -d site`, and open http://localhost:58000:
+
+```sh
+cd web
+npm ci
+npm run dev
+npm run typecheck && npm run lint
+```
+
+When the API changes, run `uv run python -m docchat_api.openapi > web/openapi.json` and `npm run api:types`. A test fails while they differ.
 
 To measure quality, put the files listed in [evals/retrieval/documents.json](evals/retrieval/documents.json) into one folder; the list gives each file's source, licence and checksum. With the services running:
 

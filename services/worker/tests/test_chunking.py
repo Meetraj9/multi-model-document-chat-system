@@ -192,3 +192,12 @@ def test_a_table_description_longer_than_a_chunk_is_shortened() -> None:
     assert draft.tokens <= 20
     assert "…" in draft.text
     assert draft.text.endswith("A1")
+
+
+def test_with_tables_pending_the_text_around_a_table_is_split_as_it_will_be() -> None:
+    page = [element("Before the table."), grid("x"), element("After the table.", top=0.5)]
+    contents = [PageContent(1, page)]
+    pending = [p for p in split_document(contents, [], tables_pending=True) if p.text]
+    final = split_document(contents, [table([value(0, 0, "A1")])])
+    assert [p.text for p in pending] == [p.text for p in final if p.group.kind is ChunkKind.TEXT]
+    assert len(pending) == 2

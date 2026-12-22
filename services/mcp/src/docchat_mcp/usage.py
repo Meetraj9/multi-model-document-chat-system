@@ -5,6 +5,7 @@ from datetime import UTC, datetime, timedelta
 from docchat_core.conversations import Conversation, Message, MessageStatus
 from docchat_core.database import SessionFactory
 from docchat_core.documents import Document, DocumentStatus, Page, PageStatus
+from docchat_core.usage import ModelUsage
 from pydantic import BaseModel
 from sqlalchemy import func, select
 
@@ -27,6 +28,9 @@ class ProcessingUsage(BaseModel):
     pages: int
     failed_pages: int
     median_page_seconds: float | None
+    # The model reading documents' details and the regions users asked for.
+    model_calls: int
+    model_cost_usd: float
 
 
 class UserUsage(BaseModel):
@@ -36,6 +40,7 @@ class UserUsage(BaseModel):
     cost_usd: float
     documents: int
     pages: int
+    reading_cost_usd: float
 
 
 class UsageReport(BaseModel):
@@ -94,6 +99,18 @@ async def usage_report(sessions: SessionFactory, hours: int) -> UsageReport:
                 .group_by(Conversation.owner_id)
             )
         }
+        reading = {
+            owner: (calls, cost)
+            for owner, calls, cost in await session.execute(
+                select(
+                    ModelUsage.owner_id,
+                    func.coalesce(func.sum(ModelUsage.calls), 0),
+                    func.coalesce(func.sum(ModelUsage.cost_usd), 0),
+                )
+                .where(ModelUsage.created_at >= since)
+                .group_by(ModelUsage.owner_id)
+            )
+        }
         by_user_documents = {
             owner: (count, pages)
             for owner, count, pages in await session.execute(
@@ -114,8 +131,9 @@ async def usage_report(sessions: SessionFactory, hours: int) -> UsageReport:
             cost_usd=float(by_user_questions.get(owner, (0, 0, 0.0))[2]),
             documents=by_user_documents.get(owner, (0, 0))[0],
             pages=by_user_documents.get(owner, (0, 0))[1],
+            reading_cost_usd=float(reading.get(owner, (0, 0.0))[1]),
         )
-        for owner in sorted(by_user_questions.keys() | by_user_documents.keys())
+        for owner in sorted(by_user_questions.keys() | by_user_documents.keys() | reading.keys())
     ]
     input_tokens, output_tokens, cost, median_ms = totals
     count, failed_count, pages, failed_pages, median_page_ms = processing
@@ -138,6 +156,8 @@ async def usage_report(sessions: SessionFactory, hours: int) -> UsageReport:
             pages=pages,
             failed_pages=failed_pages,
             median_page_seconds=median_page_ms / 1000 if median_page_ms is not None else None,
+            model_calls=sum(calls for calls, _ in reading.values()),
+            model_cost_usd=float(sum(cost for _, cost in reading.values())),
         ),
         users=users,
     )

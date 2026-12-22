@@ -19,7 +19,17 @@ from .conftest import database_url
 from .identity import Identity
 
 API_URL = os.environ.get("API_URL", "http://127.0.0.1:8000")
-PATHS = ("", "/pages", "/pages/1", "/pages/1/image", "/tables", "/issues", "/events")
+PATHS = (
+    "",
+    "/pages",
+    "/pages/1",
+    "/pages/1/image",
+    "/tables",
+    "/issues",
+    "/events",
+    "/regions",
+    "/usage",
+)
 TERMINAL_STATUSES = {"completed", "completed_with_issues", "failed"}
 
 
@@ -208,6 +218,17 @@ async def test_a_finished_document_has_nothing_to_retry(client: AsyncClient) -> 
     assert response.status_code == 409
 
 
+async def test_a_document_without_doubtful_regions_offers_none_to_read(
+    client: AsyncClient,
+) -> None:
+    url = f"/documents/{(await upload_and_wait(client, pdf_bytes(1), 'blank.pdf'))['id']}"
+    offer = (await client.get(f"{url}/regions")).json()
+    assert offer["regions"] == [] and offer["cost_per_region_usd"] > 0
+    response = await client.post(f"{url}/regions", json={})
+    assert (response.status_code, response.json()["detail"]["code"]) == (409, "nothing_to_read")
+    assert (await client.get(f"{url}/usage")).json() == {"cost_usd": 0, "runs": []}
+
+
 async def test_a_deleted_document_is_gone(client: AsyncClient) -> None:
     url = f"/documents/{(await upload_and_wait(client, pdf_bytes(1), 'a.pdf'))['id']}"
     assert (await client.delete(url)).status_code == 204
@@ -224,6 +245,7 @@ async def test_other_users_cannot_reach_any_document_route(
         assert (await client.get(url + path, headers=other)).status_code == 404
     assert (await client.get(f"{url}/tables/{uuid4()}", headers=other)).status_code == 404
     assert (await client.post(f"{url}/retry", headers=other)).status_code == 404
+    assert (await client.post(f"{url}/regions", json={}, headers=other)).status_code == 404
     assert (await client.delete(url, headers=other)).status_code == 404
     assert (await client.get(url)).status_code == 200
 

@@ -9,6 +9,7 @@ from docchat_core.documents import DocumentStatus, MediaType, PageMethod, PageSt
 from docchat_core.issues import IssueKind, Severity
 from docchat_core.search import FoundPassage
 from docchat_core.tables import TableColumn, TableFlag, TablePlace, TableValue
+from docchat_core.usage import ModelPurpose
 from pydantic import BaseModel, ConfigDict, Field, StringConstraints
 
 
@@ -34,6 +35,14 @@ class DocumentResponse(BaseModel):
     updated_at: datetime
 
 
+class DetailResponse(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
+    name: str
+    value: str
+    page: int
+
+
 class DocumentPage(BaseModel):
     items: list[DocumentResponse]
     total: int
@@ -48,6 +57,8 @@ class PageResponse(BaseModel):
     width: float | None
     height: float | None
     ocr_confidence: float | None
+    # Degrees the page was turned clockwise before it was read; regions refer to the turned page.
+    turned: int
     duration_ms: int | None
     error_code: str | None
     error_message: str | None
@@ -85,6 +96,45 @@ class IssueResponse(BaseModel):
     message: str
     page: int | None
     region: Region | None
+    # Positions of the elements on the page that the vision model could read to resolve it.
+    elements: list[int]
+
+
+class RegionRef(BaseModel):
+    page: int
+    position: int
+
+
+class ReadRegionsRequest(BaseModel):
+    regions: list[RegionRef] | None = Field(
+        default=None, description="The regions to read; all that are offered if left out."
+    )
+
+
+class RegionOffer(BaseModel):
+    """Regions the vision model could read better than the parser did, and their likely cost."""
+
+    regions: list[RegionRef]
+    cost_per_region_usd: float = Field(
+        description="Average cost of reading one region, from earlier readings or an estimate."
+    )
+
+
+class ModelRunResponse(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
+    purpose: ModelPurpose
+    calls: int
+    input_tokens: int
+    output_tokens: int
+    cost_usd: float
+    duration_ms: int
+    created_at: datetime
+
+
+class DocumentUsageResponse(BaseModel):
+    cost_usd: float
+    runs: list[ModelRunResponse]
 
 
 class ErrorResponse(BaseModel):

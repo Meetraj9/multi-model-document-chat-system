@@ -145,17 +145,20 @@ services:
       KC_DB_URL: jdbc:postgresql://postgres:5432/keycloak
       KC_DB_USERNAME: docchat
       KC_DB_PASSWORD: ${POSTGRES_PASSWORD:?}
-      # Tokens name this address as their issuer, wherever they were requested from.
-      KC_HOSTNAME: ${KEYCLOAK_URL:-http://localhost:58080}
+      # Users reach sign-in through the site's address, so tokens name it as their issuer,
+      # wherever they were requested from. The admin console is only reachable on this machine.
+      KC_HOSTNAME: ${SITE_URL:-http://localhost:58000}
+      KC_HOSTNAME_ADMIN: http://localhost:${KEYCLOAK_PORT:-58080}
       KC_HOSTNAME_BACKCHANNEL_DYNAMIC: "true"
       KC_HEALTH_ENABLED: "true"
       KC_BOOTSTRAP_ADMIN_USERNAME: admin
       KC_BOOTSTRAP_ADMIN_PASSWORD: ${KEYCLOAK_ADMIN_PASSWORD:?}
       KEYCLOAK_AI_SECRET: ${KEYCLOAK_AI_SECRET:?}
       KEYCLOAK_EVALUATION_SECRET: ${KEYCLOAK_EVALUATION_SECRET:?}
+      KEYCLOAK_WEB_SECRET: ${KEYCLOAK_WEB_SECRET:?}
       API_AUDIENCE: ${API_AUDIENCE:-docchat-api}
       MCP_AUDIENCE: ${MCP_AUDIENCE:-docchat-mcp}
-      WEB_URL: ${WEB_URL:-http://localhost:3000}
+      SITE_URL: ${SITE_URL:-http://localhost:58000}
     ports: ["127.0.0.1:${KEYCLOAK_PORT:-58080}:8080"]
     volumes: ["./keycloak/docchat-realm.json:/opt/keycloak/data/import/docchat-realm.json:ro"]
     depends_on:
@@ -194,7 +197,7 @@ services:
       DAILY_QUESTIONS_PER_USER: ${DAILY_QUESTIONS_PER_USER:-300}
       MAX_DOCUMENTS_PER_USER: ${MAX_DOCUMENTS_PER_USER:-200}
       MAX_ACTIVE_DOCUMENTS_PER_USER: ${MAX_ACTIVE_DOCUMENTS_PER_USER:-5}
-      AUTH_ISSUER: ${KEYCLOAK_URL:-http://localhost:58080}/realms/docchat
+      AUTH_ISSUER: ${SITE_URL:-http://localhost:58000}/realms/docchat
       AUTH_JWKS_URL: http://keycloak:8080/realms/docchat/protocol/openid-connect/certs
       AUTH_AUDIENCE: ${API_AUDIENCE:-docchat-api}
     ports: ["127.0.0.1:${API_PORT:-8000}:8000"]
@@ -250,7 +253,7 @@ services:
     environment:
       <<: *app-environment
       PUBLIC_URL: http://localhost:${MCP_PORT:-58003}/mcp
-      AUTH_ISSUER: ${KEYCLOAK_URL:-http://localhost:58080}/realms/docchat
+      AUTH_ISSUER: ${SITE_URL:-http://localhost:58000}/realms/docchat
       AUTH_JWKS_URL: http://keycloak:8080/realms/docchat/protocol/openid-connect/certs
       AUTH_AUDIENCE: ${MCP_AUDIENCE:-docchat-mcp}
     ports: ["127.0.0.1:${MCP_PORT:-58003}:8000"]
@@ -279,10 +282,15 @@ services:
   worker:
     build: *worker-build
     image: docchat-worker
-    command: ["taskiq", "worker", "docchat_worker.main:broker", "--workers", "1", "--max-async-tasks", "1"]
+    # Each process parses one batch at a time and holds its own models, about 2 GB.
+    command: ["taskiq", "worker", "docchat_worker.main:broker", "--workers", "${PARSER_PROCESSES:-1}", "--max-async-tasks", "1"]
     environment:
       <<: *app-environment
       HF_HUB_OFFLINE: "1"
+      PARSER_THREADS: ${PARSER_THREADS:-2}
+      # Libraries that read this instead of the parser's setting would otherwise use every core.
+      OMP_NUM_THREADS: ${PARSER_THREADS:-2}
+      MAX_QUEUED_PAGES_PER_USER: ${MAX_QUEUED_PAGES_PER_USER:-8}
       MAX_PAGES_PER_USER: ${MAX_PAGES_PER_USER:-10000}
       OPENAI_API_KEY: ${OPENAI_API_KEY:?}
       MODEL_REQUESTS_PER_MINUTE: ${MODEL_REQUESTS_PER_MINUTE:-300}
@@ -298,7 +306,42 @@ services:
         condition: service_completed_successfully
     restart: unless-stopped
     stop_grace_period: 1m
-    mem_limit: 3g
+    mem_limit: ${WORKER_MEMORY:-3g}
+
+  web:
+    build: ./web
+    image: docchat-web
+    environment:
+      SITE_URL: ${SITE_URL:-http://localhost:58000}
+      API_URL: http://api:8000
+      AUTH_ISSUER: ${SITE_URL:-http://localhost:58000}/realms/docchat
+      AUTH_DISCOVERY_URL: http://keycloak:8080/realms/docchat/.well-known/openid-configuration
+      AUTH_CLIENT_SECRET: ${KEYCLOAK_WEB_SECRET:?}
+      SESSION_REDIS_URL: redis://redis:6379/1
+    depends_on:
+      api:
+        condition: service_healthy
+      keycloak:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:3000/health').then(r => process.exit(r.ok ? 0 : 1), () => process.exit(1))"]
+      interval: 10s
+      start_period: 30s
+      start_interval: 2s
+    restart: unless-stopped
+    mem_limit: 384m
+
+  site:
+    image: caddy:2.11.9-alpine
+    environment:
+      WEB_UPSTREAM: ${WEB_UPSTREAM:-web:3000}
+    ports: ["127.0.0.1:${SITE_PORT:-58000}:80"]
+    volumes: ["./site/Caddyfile:/etc/caddy/Caddyfile:ro"]
+    depends_on:
+      keycloak:
+        condition: service_healthy
+    restart: unless-stopped
+    mem_limit: 64m
 
 volumes:
   postgres:

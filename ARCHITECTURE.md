@@ -5,11 +5,11 @@ Status: **agreed design, 21 December 2026**. Built phase by phase; `docs/PLAN.md
 ## Shape
 
 ```
-browser -> api -> Redis queue -> ingestion workers -> Postgres, file storage, Qdrant
-            |
-            +--> ai (agent) -> mcp (tools) -> Postgres, file storage, Qdrant
-                    |
-                    +--> LLM provider
+browser -> site (Caddy) -> web (Next.js) -> api -> Redis queue -> ingestion workers -> Postgres, file storage, Qdrant
+              |                               |
+              +--> Keycloak sign-in pages     +--> ai (agent) -> mcp (tools) -> Postgres, file storage, Qdrant
+                                                      |
+                                                      +--> LLM provider
 
 SSE: workers and ai write events to Redis Streams; api relays them.
 MLflow receives traces from the workers and ai. Tool calls appear in ai's trace.
@@ -18,6 +18,8 @@ Keycloak signs users in and issues the tokens every service checks.
 
 | Service | Owns | Scales on |
 |---|---|---|
+| `site` | one public address for the application and Keycloak's sign-in pages | connections |
+| `web` | pages, sign-in sessions, passing calls to the API | connections |
 | `api` | sign-in checks, uploads, library, chat endpoints, SSE relay | connections |
 | `ai` | agent loop, guardrail, citation verification | concurrent runs (I/O bound) |
 | `worker` | parsing, OCR, chunking, embedding | queue depth (CPU and memory bound) |
@@ -26,7 +28,7 @@ Keycloak signs users in and issues the tokens every service checks.
 
 **Why split it this way.** Parsing is heavy on CPU and memory, while chat mostly waits on the network. In one process a large upload would slow every conversation. Splitting further, for example a service each for chunking and embedding, adds network calls without a scaling benefit. Our own services live in one uv workspace and share a small package of Pydantic models.
 
-**Scaling workers.** The API only enqueues work; it does not process it. More worker replicas take more jobs from the same queue, scaled on queue depth. Postgres holds the job state, so losing a worker or the queue loses no completed pages.
+**Scaling workers.** The API only enqueues work; it does not process it. More worker processes and replicas take more jobs from the same queue, scaled on queue depth; each user has only a few batches queued at once, so users take turns (section 7). Postgres holds the job state, so losing a worker or the queue loses no completed pages.
 
 ## 1. Parsing: Docling
 
@@ -35,20 +37,24 @@ Keycloak signs users in and issues the tokens every service checks.
 | **Docling 2.159** | MIT | Layout, table structure, OCR, chart extraction, page ranges and element positions in one library. **Chosen.** |
 | LiteParse 2.26 | Apache-2.0 | Open source, fast, returns bounding boxes. Its README points complex documents to a heavier parser. |
 | MinerU 4.4 | Apache-2.0 plus terms | Strong published scores. Needs visible attribution in online services, and a paid licence above 100M users or $20M monthly revenue. |
-| PaddleOCR-VL | Apache-2.0 | Strong published scores. Best suited to GPU serving. |
+| PaddleOCR-VL | Apache-2.0 | Strong published scores. Too heavy for CPU-only workers. |
 | Unstructured 0.27 | Apache-2.0 | Broad file support. Not benchmarked here. |
 
 **Async.** Docling's converter is a blocking, CPU-heavy call, so each worker process parses one batch at a time on its own thread. The API stays responsive because it only queues the work. `docling-serve` does offer async jobs with a Redis queue, but tracks jobs per conversion request. We need checkpoints per page, so we call the library directly with `page_range`.
 
-**OCR.** Docling with RapidOCR on pages that lack usable text. Text direction is judged for the whole page, not line by line: the line-by-line default read `-7` upside down, while the page-level check also reads scans turned by 90, 180 or 270 degrees. A page whose text is turned is turned upright and parsed again, so its reading order and tables come out right; citations point at the upright image, and the page records how far it was turned. If scanned volume grows, PaddleOCR-VL on a GPU worker is the next step.
+**OCR.** Docling with RapidOCR on pages that lack usable text. Text direction is judged for the whole page, not line by line: the line-by-line default read `-7` upside down, while the page-level check also reads scans turned by 90, 180 or 270 degrees. A page whose text is turned is turned upright and parsed again, so its reading order and tables come out right; citations point at the upright image, and the page records how far it was turned.
 
-**Vision model.** After parsing, the worker sends crops of three kinds of region to GPT-6 Luna (section 10), with structured output:
+**Vision model, on request.** Reading a document never calls the vision model on its own. Three kinds of region are offered to it instead:
 
-- figures, which come back as a description and, for a chart, its values;
+- figures, which would come back as a description and, for a chart, its values;
 - text on pages read with low OCR confidence;
 - tables on such pages, and tables whose layout the table checks doubt (values in the header, a missing row label, merged cells).
 
-Docling keeps the positions; the model replaces only the text or cells. Everything it read is marked as read by a model, and chart values as estimates. Both marks are stored with the element and go into the text that is searched and shown to the answering model, so an answer can say a value is approximate. A table the model read has no cell positions, so its citations show the whole table. If a call fails, the parser's reading is kept and the page's issue still says the region was not read.
+Each such region is an issue that names the elements the model would read, and the element is marked as offered. The user sees the issues with an estimate of the cost, and chooses to read all offered regions of a document or those of one issue. The estimate is the average cost per region of recent readings, or a set figure before there are any. Paying for every figure and doubtful table of every upload would cost money on documents nobody asks about; the parser's reading is usable for most questions, and the issue says what it may have missed.
+
+When the user asks, the document goes to `reading_regions`: the worker sends crops of the stored page images to GPT-6 Luna (section 10) with structured output, then builds tables and passages again. Docling keeps the positions; the model replaces only the text or cells. Everything it read is marked as read by a model, and chart values as estimates. Both marks are stored with the element and go into the text that is searched and shown to the answering model, so an answer can say a value is approximate. A table the model read has no cell positions, so its citations show the whole table. If a call fails, the parser's reading is kept, the element is marked as failed and an issue says the user can ask again.
+
+Pictures in HTML that point to other websites are not fetched, so there is nothing to read. Each is reported as a picture that was not loaded and is not offered to the model; before this, broken-image placeholders were sent to it and described.
 
 Values on charts without printed labels are read from the axis at each labelled point. On one chart page tested, the description and 60 values came back in one call; they are estimates, not a substitute for the data behind the chart.
 
@@ -60,13 +66,11 @@ Values on charts without printed labels are read from the axis at each labelled 
 | Digital, one page per call, CPU | 1 to 17 s, highest on dense tables |
 | Scanned, with RapidOCR | 10 to 25 s |
 
-- One worker needs roughly 4 to 5 minutes for a digital 80-page filing. Pages are independent, so more workers shorten this, as long as each has its own CPU cores.
-- A worker used up to 1.9 GB of memory and took 7 to 27 s to load its models, so workers stay running and get about 2.5 GB each.
-- The worker container peaked at 2.1 GB while parsing scans, HTML and digital pages, so it is limited to 3 GB. Its image is 3.7 GB.
-- On an Apple laptop the Linux container is about three times slower than running the worker directly (88 s against 29 s for 16 digital pages) and uses about five times the CPU time. The likely cause is that Linux containers cannot use Apple's accelerated maths library.
-- Two workers on an 8 GB laptop were no faster than one, because the machine ran out of memory. Scaling is measured in phase 10 on suitable hardware.
-- Apple's GPU was no faster than the CPU in this test.
-- Docling publishes 3.1 to 7.9 pages per second for digital PDFs on NVIDIA GPUs. GPU workers are the step after adding CPU workers.
+- One worker needs roughly 4 to 5 minutes for a digital 80-page filing. Pages are independent, so more processes shorten this, as long as each has its own CPU cores.
+- A worker used up to 1.9 GB of memory and took 7 to 27 s to load its models, so workers stay running and get about 2 GB per parser process.
+- **Where the time goes.** On 16 table-heavy pages of an annual report, rebuilding table structure took about 95% of the time, page layout most of the rest. The table model reads a table cell by cell, so one process stops gaining at 2 threads: 9.0 s per page with 1 thread, 4.9 with 2, 4.8 with 4. More cores are used by more processes (`PARSER_PROCESSES`, `PARSER_THREADS`), not more threads. Docling's fast table mode was only 13% faster, so the accurate one is kept. Fetching the original again for each batch takes 14 to 36 ms.
+- **Apple laptops.** On an 8 GB M1, two processes of two threads read the 80-page filing in 6 min 29 s, against 5 min 50 s for one process: each batch ran about twice as slowly. One process is the default; server sizing is measured in phase 10.
+- **Turns between users.** While that filing was being read, a 3-page document uploaded by another user 20 s later was ready after 114 s. Before turns were added it waited behind all 20 batches.
 - Pages are sent in small batches but saved individually, which keeps page-level recovery.
 
 **Accuracy.** Checked on 38 random pages from OmniDocBench (seven document types) and PubTabNet, with 31 labelled tables. "Content" compares cell text, "structure" compares rows and columns; 1.0 is perfect.
@@ -80,11 +84,11 @@ Values on charts without printed labels are read from the axis at each labelled 
 
 - 25 of the 28 full pages kept at least 95% of the labelled words.
 - Docling's second table model (TableFormer V2) was worse on the digital set (0.77 and 0.71), so the default is kept.
-- **Known weak spots:** very low-resolution images, where rows merge, and tables printed sideways on an upright page, where rows and columns are mixed up. Landscape pages stored with a rotation read correctly, and so do scans that are themselves turned (a sideways scan of a manual page gave its 5 × 12 table correctly after turning). The weak spots are flagged (section 4); the doubtful tables among them go to the vision model.
+- **Known weak spots:** very low-resolution images, where rows merge, and tables printed sideways on an upright page, where rows and columns are mixed up. Landscape pages stored with a rotation read correctly, and so do scans that are themselves turned (a sideways scan of a manual page gave its 5 × 12 table correctly after turning). The weak spots are flagged (section 4); the doubtful tables among them are offered to the vision model.
 
 ## 2. Checkpoints, retries and lost data
 
-Stages: `validate -> parse -> build tables -> index`, where indexing chunks, embeds and stores. Parsing is tracked per page, indexing per batch. Building tables covers the whole document in one step, because it needs neighbouring pages and takes little time, so it is simply run again after a failure. Indexing resumes by itself: passages that already have a vector are not embedded again.
+Stages: `validate -> parse -> build tables -> index`, where indexing chunks, embeds and stores. Parsing is tracked per page, indexing per batch. Building tables covers the whole document in one step, because it needs neighbouring pages and takes little time, so it is simply run again after a failure. Indexing resumes by itself: passages that already have a vector are not embedded again. Pages are embedded while later pages are still parsed: after each batch, the run of parsed pages from the first is split and embedded, with tables left for the end because they may continue on pages not read yet. Those points are hidden from search. Indexing the document then finds their vectors by content and removes the hidden points, so a long document spends little time in indexing after parsing ends. Only a run from the first page is used, because a passage carries the headings above it.
 
 - Each unit has a Postgres row with status, attempts, error, duration and tokens. Output is saved before the row is marked done.
 - A worker claims a page by changing its status in one statement, so a job delivered twice does the work once. Saving a page replaces its content in one transaction.
@@ -231,6 +235,8 @@ Latency rises once queries outnumber CPU cores, so each replica runs at most 8 a
 ## 7. Queue, events and files
 
 - **Taskiq with Redis** for jobs: async-native, and Redis is already needed for rate limits and events. Postgres remains the source of truth, and a sweep in the worker requeues anything stuck. This is needed: `taskiq-redis` 1.2 reclaims a dead worker's jobs only after another new job arrives, so on a quiet system they would wait indefinitely.
+- **Users take turns.** A document's pages are not all queued at once. Each user has at most `MAX_QUEUED_PAGES_PER_USER` pages queued or being parsed; each finished batch queues the next. A large upload therefore holds a few places in the queue, and another user's document waits behind a few batches rather than behind all of its pages. The limit must be at least the batch size times the parser processes, or one user alone leaves processes idle. Before this, an 80-page document put 20 batches ahead of everyone.
+- **What the sweep requeues.** A page being parsed for longer than `STALE_AFTER` (15 minutes) belonged to a worker that stopped. A page waiting in the queue is left alone for `REQUEUE_AFTER` (an hour), because with the turns above a long wait means its message was lost, not that it is slow; requeueing every waiting page after 15 minutes would add copies to a long queue on every sweep. The stream keeps 10,000 messages, far more than the queued batches of all users.
 - **Redis Streams for SSE.** Events have ids, so a browser reconnecting with `Last-Event-ID` receives what it missed from any API replica. Ingestion and answers use the same mechanism. Events expire after a day; a finished answer is then replayed from Postgres.
 - **HTTP connections** between services are given up after 2 idle seconds. Our servers and httpx both use 5, so a request could be sent on a connection that was just closing. In a test aimed at that moment, 55 of 1,500 requests were lost, and none after the change.
 - **SeaweedFS** (Apache-2.0, self-hosted, free) for uploaded files, page images and table files, through its own HTTP API. A plain folder would be simpler, but API and worker replicas on different machines could not share it, and Postgres would grow large and slow to back up.
@@ -265,7 +271,7 @@ Claims are streamed **after** each one passes. Streaming raw tokens would show u
 
 **Failures.** `ai` updates a heartbeat while it works. If it stops, another replica ends the question with an error after a minute, and the user can ask again. The same heartbeat notices a cancelled question. A failed or cancelled question leaves nothing in the conversation.
 
-**Usage** is stored for each question: calls, tokens, cost and time. The daily limits read a separate table, so deleting a conversation does not reset them. Reading documents calls the paid model only for the regions in section 1 and for a document's details; the time of each page is stored, and the time of each stage is in its trace.
+**Usage** is stored for each question: calls, tokens, cost and time. The daily limits read a separate table, so deleting a conversation does not reset them. Reading documents calls the paid model only for a document's details and for the regions a user asks for (section 1). Each of those runs is stored with its document and user: calls, tokens, cost and time. The document page shows the total, and the administrators' usage report adds it up per user. The rows keep the user when the document is deleted. The time of each page is stored, and the time of each stage is in its trace.
 
 **Live results** on the 28 questions about several years of reports, GPT-6 Luna, 21 December 2026, last run:
 
@@ -293,7 +299,7 @@ On 15 questions about other kinds of document, 14 cited the expected page. The o
 Official `mcp` SDK 2.4 over Streamable HTTP. Keycloak 26 signs users in and issues tokens; the API and the MCP server only verify them, against Keycloak's published keys.
 
 ```
-browser --token for docchat-api--> api --same token--> ai --token exchange--> Keycloak
+web --token for docchat-api--> api --same token--> ai --token exchange--> Keycloak
                                                        |
                                                        +--token for docchat-mcp--> mcp
 ```
@@ -302,7 +308,7 @@ browser --token for docchat-api--> api --same token--> ai --token exchange--> Ke
 
 | Client | Kind | Used for |
 |---|---|---|
-| `docchat-web` | public, PKCE | browser sign-in (phase 9) |
+| `docchat-web` | confidential, PKCE | browser sign-in through the web server (section 14) |
 | `docchat-ai` | confidential | exchanging a user's token for an MCP token |
 | `docchat-evaluation` | confidential, service account | the evaluation runners |
 
@@ -367,9 +373,9 @@ Workers and everything that searches need embeddings. They call one shared embed
 
 **LLM: GPT-6 Luna** ($0.10 in / $0.50 out per 1M tokens), which supports structured outputs, tools, streaming and image input. Measured on the questions in section 8, one costs about $0.001, because most input is repeated between calls and billed at the cached price of $0.01.
 
-Luna accepts tools together with reasoning only through the Responses API. We send `store=false`, so no conversation is stored there for later calls, and pass its encrypted reasoning back between calls. Questions and what the tools return for them (passages, pages, table rows) are sent to OpenAI. So are, from the worker, crops of page images (section 1) and the text of each document's first pages, from which its details are read.
+Luna accepts tools together with reasoning only through the Responses API. We send `store=false`, so no conversation is stored there for later calls, and pass its encrypted reasoning back between calls. Questions and what the tools return for them (passages, pages, table rows) are sent to OpenAI. So are, from the worker, the text of each document's first pages, from which its details are read, and crops of page images when a user asks for regions to be read (section 1).
 
-**Document details.** The worker reads the facts that identify a document from the text of its first pages: title, kind of document, dates and period, organisations, people, places and identifiers. They are stored as name and value pairs with their page. A value is kept only if its words appear in that order on the page given; figure descriptions, which the model wrote, are not part of that text. The agent sees the details when it lists documents, which helps it choose between, for example, several years of the same report; the guardrail sees them too. They are read once per document, also when its pages are reused, because one call on a few pages costs little.
+**Document details.** The worker reads the facts that identify a document from the text of its first pages: title, kind of document, dates and period, organisations, people, places and identifiers. They are stored as name and value pairs with their page. A value is kept only if its words appear in that order on the page given; figure descriptions, which the model wrote, are not part of that text. The agent sees the details when it lists documents, which helps it choose between, for example, several years of the same report; the guardrail sees them too. They are read once per document, also when its pages are reused, because one call on a few pages costs little (about 3,000 tokens in and a few hundred out). They are not read again when tables are rebuilt after a reading of regions. They are kept in Postgres only: they describe a whole document, which helps choose between documents but not find a passage, and the pages they come from are already searchable.
 
 The model name comes from settings. All calls, from `ai` and from the workers, pass through one limiter in Redis that every replica shares; it lives in the core package for that reason. Its defaults, 300 requests and 400K tokens a minute, are deliberately low: set them to the limits of the account, because about ten questions at once already wait for them. The brief asks for a design that respects free-tier limits, and the same limiter and budgets provide that. Free tiers were considered and not chosen: Gemini Flash allows about 20 requests a day (third-party reading), and Groq's 8K tokens per minute is too small for document context.
 
@@ -438,3 +444,26 @@ All configurable. A limit that is reached returns HTTP 429 with a code, a messag
 - A question reserves its usage row in the same transaction as the check, so it counts before it is answered. A question that cannot be queued gives the row back.
 - A document is counted against the page limit when the worker has counted its pages. An HTML file counts as one page until it is rendered, because its page count is not known before. A document over the limit fails with `page_limit_reached`, and its pages are not parsed.
 - The per-user token limit counts answering only. Reading documents (vision and details) is not charged to the user; the account-wide limiter covers it.
+
+## 14. Web application
+
+Next.js 16 (App Router) with shadcn/ui on Base UI, TanStack Query for server state, react-pdf for PDFs and Vega-Lite for charts.
+
+**Sign-in through the web server.** The browser never holds a token. The `docchat-web` client is confidential: the web server runs the authorization-code flow with PKCE, keeps the tokens in Redis (database 1, key = hash of a random cookie id, for `SESSION_SECONDS`) and gives the browser only an httpOnly cookie. Every API call goes through `/api/...` on the web server, which adds the token and streams the request and response, uploads and SSE included. A script running in the page has no token to read, and the API checks tokens exactly as before.
+
+- Tokens are refreshed when less than `REFRESH_BEFORE_SECONDS` (420 s) remain, which is longer than the 330 s the API needs before it accepts a question (section 9). Concurrent requests share one refresh.
+- A refresh that Keycloak refuses ends the session; the API call then returns 401 `signed_out` and the page sends the user to sign in again.
+- Sign-out is a POST that removes the session and ends the Keycloak session.
+- Libraries checked: `openid-client` 6 is maintained and certified; Auth.js v5 was still beta, and would have put tokens in an encrypted cookie that grows with each token.
+
+**One address.** Caddy (`site`) serves the application and Keycloak's `/realms` and `/resources` paths at `SITE_URL`, so tokens name one issuer for the browser, the API and the MCP server, and one tunnel or certificate covers both. Keycloak reaches services inside Docker by its internal name (`KC_HOSTNAME_BACKCHANNEL_DYNAMIC`), and its admin console is published only on this machine. Changing `SITE_URL` changes the redirect addresses in the realm, so the realm must be imported again.
+
+**Types from the API.** The API's OpenAPI schema is committed as `web/openapi.json`, and `openapi-typescript` generates `web/lib/api/schema.d.ts` from it. FastAPI does not describe what an SSE stream sends, so the API adds a schema for each stream: a list of event names, each with the model its data holds. The web app maps those names to handlers, and a missing name fails the type check. A test fails when the committed schema differs from the API's.
+
+**Progress.** A document's page streams its events over SSE and resumes with `Last-Event-ID`. The library does not open a stream per document: browsers allow six HTTP/1.1 connections per address, and a library with several documents being read would use them all. It reloads the list every `NEXT_PUBLIC_LIBRARY_REFRESH_MS` while any document is being read.
+
+**Viewer.** PDFs are drawn by react-pdf from the original file; HTML and image files show the page images made while reading them. Regions are fractions of the upright page, so the viewer turns a PDF page by its own rotation plus the turn the worker applied before reading, and highlights land on the same place.
+
+**Reading regions.** The Issues tab shows how many regions the vision model could read and what that would cost, with one button for all of them and one on each issue that names regions. Both ask for confirmation, saying what is sent to the provider and that the document cannot be asked about until it is rebuilt. The cost of the model's work on a document is shown beside its size and date.
+
+**States.** Every stage, refusal, partial answer, failed page, limit (with its reset time), lost connection and sign-in expiry has its own message. The chat sits beside the viewer on wide screens; on narrow screens conversations and sources open as sheets.

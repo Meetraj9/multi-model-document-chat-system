@@ -10,6 +10,10 @@ class ApiSettings(CoreSettings, TokenSettings):
     # service's run timeout and a margin.
     question_token_seconds: float = 330
     max_upload_bytes: int = 50 * 1024 * 1024
+    # Cost of the vision model reading one region, shown before any reading has been measured.
+    region_cost_estimate_usd: float = 0.001
+    # Recent readings whose average cost per region is shown instead, once there are any.
+    region_cost_sample_runs: int = 100
     readiness_timeout_seconds: float = 3
     event_poll_seconds: float = 10
 

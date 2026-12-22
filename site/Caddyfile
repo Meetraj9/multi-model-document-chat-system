@@ -1,0 +1,13 @@
+# One address for the application and its sign-in pages, so one tunnel or certificate serves both.
+:80 {
+	@identity path /realms/* /resources/*
+	handle @identity {
+		reverse_proxy keycloak:8080
+	}
+	handle {
+		reverse_proxy {$WEB_UPSTREAM} {
+			# Answers and progress stream as they happen.
+			flush_interval -1
+		}
+	}
+}

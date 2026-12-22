@@ -49,12 +49,18 @@ class DetailsReader:
         self._limiter = limiter
         self._settings = settings
 
-    async def read(self, pages: Sequence[PageText]) -> tuple[list[Detail], list[Issue]]:
+    def counter(self) -> TokenCounter:
+        """Counts what the calls given it use, and reports it to the account's shared limit."""
+        return TokenCounter(self._limiter)
+
+    async def read(
+        self, pages: Sequence[PageText], counter: TokenCounter
+    ) -> tuple[list[Detail], list[Issue]]:
         shown = _first_pages(pages, self._settings)
         if not shown:
             return [], []
         try:
-            reading = await self._ask(shown)
+            reading = await self._ask(shown, counter)
         except Exception:
             logger.exception("Could not read the details of a document")
             return [], [
@@ -74,13 +80,11 @@ class DetailsReader:
             logger.info("Dropped %s details that are not printed on the page given", dropped)
         return kept[: self._settings.details_max_items], []
 
-    async def _ask(self, pages: Sequence[PageText]) -> Details:
+    async def _ask(self, pages: Sequence[PageText], counter: TokenCounter) -> Details:
         text = "\n\n".join(f"[Page {page.number}]\n{page.text}" for page in pages)
         reader = self._model.with_structured_output(Details, strict=True)
         result = await reader.ainvoke(
-            [SystemMessage(PROMPT), HumanMessage(text)],
-            # Reports the tokens to the limit that the whole provider account shares.
-            RunnableConfig(callbacks=[TokenCounter(self._limiter)]),
+            [SystemMessage(PROMPT), HumanMessage(text)], RunnableConfig(callbacks=[counter])
         )
         if not isinstance(result, Details):
             raise TypeError(f"The model returned {type(result).__name__}")

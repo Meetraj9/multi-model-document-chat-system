@@ -37,6 +37,8 @@ class DocumentStatus(StrEnum):
     PARSING = "parsing"
     BUILDING_TABLES = "building_tables"
     INDEXING = "indexing"
+    # The user asked for regions to be read by the model; tables and passages are then rebuilt.
+    READING_REGIONS = "reading_regions"
     COMPLETED = "completed"
     COMPLETED_WITH_ISSUES = "completed_with_issues"
     FAILED = "failed"
@@ -49,8 +51,18 @@ FINAL_DOCUMENT_STATUSES = frozenset(
 
 class PageStatus(StrEnum):
     PENDING = "pending"
+    # Sent to the queue. Only a few pages of each user are, so that users take turns.
+    QUEUED = "queued"
     PARSING = "parsing"
     PARSED = "parsed"
+    FAILED = "failed"
+
+
+class ModelReading(StrEnum):
+    """Whether the model could read an element better than the parser did."""
+
+    SUGGESTED = "suggested"
+    REQUESTED = "requested"
     FAILED = "failed"
 
 
@@ -93,6 +105,10 @@ class Document(Base):
     parser_version: Mapped[str | None] = mapped_column(String(64))
     error_code: Mapped[str | None] = mapped_column(String(64))
     error_message: Mapped[str | None] = mapped_column(Text)
+    # Details are read once, also when tables are built again after regions are read.
+    details_read: Mapped[bool] = mapped_column(default=False, server_default=false())
+    # Pages from the first whose passages were indexed ahead, while later pages were parsed.
+    indexed_ahead: Mapped[int] = mapped_column(default=0, server_default="0")
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
     updated_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), server_default=func.now(), onupdate=func.now()
@@ -129,6 +145,10 @@ class Page(Base):
     # Degrees by which the page was turned clockwise to make it upright before it was read.
     turned: Mapped[int] = mapped_column(default=0, server_default="0")
     unread: Mapped[list[dict[str, Any]]] = mapped_column(JSONB, default=list)
+    # Pictures whose image is on another website, which is not fetched.
+    missing_pictures: Mapped[list[dict[str, Any]]] = mapped_column(
+        JSONB, default=list, server_default="[]"
+    )
     reused: Mapped[bool] = mapped_column(default=False, server_default=false())
     duration_ms: Mapped[int | None]
     error_code: Mapped[str | None] = mapped_column(String(64))
@@ -166,6 +186,7 @@ class Element(Base):
     table: Mapped[dict[str, Any] | None] = mapped_column(JSONB)
     read_by_model: Mapped[bool] = mapped_column(default=False, server_default=false())
     approximate: Mapped[bool] = mapped_column(default=False, server_default=false())
+    model_reading: Mapped[ModelReading | None] = mapped_column(string_enum(ModelReading))
 
     @property
     def content(self) -> ElementContent:
@@ -212,6 +233,8 @@ class DocumentIssue(Base):
     message: Mapped[str] = mapped_column(Text)
     page: Mapped[int | None]
     region: Mapped[dict[str, Any] | None] = mapped_column(JSONB)
+    # Positions of the elements on the page that the model could read to resolve this issue.
+    elements: Mapped[list[int]] = mapped_column(JSONB, default=list, server_default="[]")
 
 
 class DocumentDetail(Base):

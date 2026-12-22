@@ -4,7 +4,7 @@ import time
 from collections.abc import AsyncIterator, Callable, Sequence
 from concurrent.futures import Executor
 from contextlib import asynccontextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from functools import partial
 from io import BytesIO
@@ -13,7 +13,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from uuid import UUID
 
-from docchat_core.content import ElementKind
+from docchat_core.content import ElementContent, ElementKind
 from docchat_core.database import SessionFactory, lock_owner
 from docchat_core.documents import (
     Document,
@@ -22,6 +22,7 @@ from docchat_core.documents import (
     DocumentStatus,
     Element,
     MediaType,
+    ModelReading,
     Page,
     PageMethod,
     PageStatus,
@@ -33,10 +34,18 @@ from docchat_core.documents import (
 from docchat_core.events import DocumentEvent, IngestionEvents, PageEvent
 from docchat_core.index import ChunkIndex
 from docchat_core.issues import Issue, Severity
-from docchat_core.queue import enqueue_document, enqueue_indexing, enqueue_pages, enqueue_tables
+from docchat_core.model_limits import TokenCounter
+from docchat_core.queue import (
+    enqueue_document,
+    enqueue_indexing,
+    enqueue_pages,
+    enqueue_regions,
+    enqueue_tables,
+)
 from docchat_core.storage import FileStorage
 from docchat_core.tables import write_table
-from sqlalchemy import case, delete, exists, func, select, update
+from docchat_core.usage import ModelPurpose, ModelUsage, cost_usd
+from sqlalchemy import and_, case, delete, exists, func, or_, select, tuple_, update
 from sqlalchemy.ext.asyncio import AsyncSession
 from taskiq import AsyncBroker
 
@@ -44,7 +53,7 @@ from docchat_worker.details import Detail, DetailsReader, PageText
 from docchat_worker.indexing import DocumentIndexer
 from docchat_worker.inspection import DocumentRejectedError, count_pages
 from docchat_worker.parsing import PageParser, ParsedPage
-from docchat_worker.quality import check_pages
+from docchat_worker.quality import check_pages, link_to_elements, model_readings
 from docchat_worker.reuse import PageReuse
 from docchat_worker.settings import WorkerSettings
 from docchat_worker.tables.build import BuiltTable, PageElements, build_tables
@@ -73,19 +82,24 @@ class Ingestion:
     index: ChunkIndex
     vision: VisionReader | None = None
     details: DetailsReader | None = None
+    indexing_ahead: set[asyncio.Task[None]] = field(default_factory=set)
 
     async def process_document(self, document_id: UUID) -> None:
         document = await self._claim_document(document_id)
         if document is not None:
             await self._inspect(document)
-        for numbers in await self._pending_batches(document_id):
-            await enqueue_pages(self.broker, document_id, numbers)
         async with self.sessions() as session:
-            status = await session.scalar(select(Document.status).where(Document.id == document_id))
-        if status is DocumentStatus.BUILDING_TABLES:
+            found = await session.get(Document, document_id)
+        if found is None:
+            return
+        if found.status is DocumentStatus.PARSING:
+            await self._queue_pages(found.owner_id)
+        elif found.status is DocumentStatus.BUILDING_TABLES:
             await enqueue_tables(self.broker, document_id)
-        elif status is DocumentStatus.INDEXING:
+        elif found.status is DocumentStatus.INDEXING:
             await enqueue_indexing(self.broker, document_id)
+        elif found.status is DocumentStatus.READING_REGIONS:
+            await enqueue_regions(self.broker, document_id)
 
     async def parse_pages(self, document_id: UUID, numbers: list[int]) -> None:
         claimed = await self._claim_pages(document_id, numbers)
@@ -104,8 +118,6 @@ class Ingestion:
                 new = {number: page for number, page in previews.items() if number not in reused}
                 if new or document.media_type is MediaType.HTML:
                     parsed = await self._run(self.parser.parse, path, document.media_type, new)
-        if self.vision and parsed:
-            parsed = await self.vision.improve(parsed)
         pages = [*reused.values(), *parsed]
         duration_ms = round((time.monotonic() - started) * 1000 / max(len(pages), 1))
 
@@ -115,6 +127,15 @@ class Ingestion:
             )
         saved = await self._save_pages(document_id, numbers, pages, set(reused), duration_ms)
         await self._continue(document_id, saved)
+        await self._queue_pages(document.owner_id)
+        ahead = asyncio.create_task(self.indexer.index_ahead(document_id))
+        self.indexing_ahead.add(ahead)
+        ahead.add_done_callback(self._ahead_done)
+
+    def _ahead_done(self, task: asyncio.Task[None]) -> None:
+        self.indexing_ahead.discard(task)
+        if not task.cancelled() and (error := task.exception()) is not None:
+            logger.error("Indexing ahead failed; the document is indexed in full", exc_info=error)
 
     async def build_tables(self, document_id: UUID) -> None:
         document = await self._claim_stage(document_id, DocumentStatus.BUILDING_TABLES)
@@ -125,19 +146,25 @@ class Ingestion:
         tables, table_issues = await self._run(
             build_tables, document_id, _page_elements(pages, elements)
         )
-        details, detail_issues = await self._read_details(pages, elements)
-        issues = [*check_pages(pages, elements, self.settings), *table_issues, *detail_issues]
+        details: list[Detail] | None = None
+        detail_issues: list[Issue] = []
+        if not document.details_read:
+            details, detail_issues = await self._read_details(document, pages, elements)
+        issues = link_to_elements(
+            [*check_pages(pages, elements, self.settings), *table_issues, *detail_issues], elements
+        )
         for table in tables:
             await self.storage.upload(
                 table_values_key(document_id, table.id),
                 BytesIO(write_table(table.values)),
                 "application/vnd.apache.parquet",
             )
-        outcome = await self._save_tables(document_id, pages, tables, details, issues)
+        readings = model_readings(issues, elements)
+        outcome = await self._save_tables(document_id, pages, tables, details, issues, readings)
         await self._continue(document_id, outcome)
 
     async def _read_details(
-        self, pages: Sequence[Page], elements: dict[int, list[Element]]
+        self, document: Document, pages: Sequence[Page], elements: dict[int, list[Element]]
     ) -> tuple[list[Detail], list[Issue]]:
         if self.details is None:
             return [], []
@@ -153,7 +180,102 @@ class Ingestion:
             )
             for page in pages
         ]
-        return await self.details.read(texts)
+        counter = self.details.counter()
+        started = time.monotonic()
+        found = await self.details.read(texts, counter)
+        await self._record_usage(document, ModelPurpose.DETAILS, counter, started)
+        return found
+
+    async def read_regions(self, document_id: UUID) -> None:
+        """Reads the regions the user asked for with the vision model, then rebuilds the rest."""
+        document = await self._claim_stage(document_id, DocumentStatus.READING_REGIONS)
+        if document is None:
+            logger.info("Skipping regions of %s: already handled", document_id)
+            return
+        async with self.sessions() as session:
+            requested = list(
+                await session.scalars(
+                    select(Element)
+                    .where(
+                        Element.document_id == document_id,
+                        Element.model_reading == ModelReading.REQUESTED,
+                    )
+                    .order_by(Element.page_number, Element.position)
+                )
+            )
+        by_page: dict[int, list[Element]] = {}
+        for element in requested:
+            by_page.setdefault(element.page_number, []).append(element)
+        results: dict[tuple[int, int], ElementContent | None] = {}
+        if self.vision is None:
+            logger.warning("No model key is set, so the regions of %s were not read", document_id)
+            results = {(element.page_number, element.position): None for element in requested}
+        else:
+            counter = self.vision.counter()
+            started = time.monotonic()
+            for number, elements in by_page.items():
+                image = BytesIO()
+                async for part in self.storage.stream(page_image_key(document_id, number)):
+                    image.write(part)
+                read = await self.vision.read(
+                    image.getvalue(), [element.content for element in elements], counter
+                )
+                for element, content in zip(elements, read, strict=True):
+                    results[(number, element.position)] = content
+            await self._record_usage(document, ModelPurpose.REGIONS, counter, started)
+        await self._continue(document_id, await self._save_regions(document_id, results))
+
+    async def _save_regions(
+        self, document_id: UUID, results: dict[tuple[int, int], ElementContent | None]
+    ) -> Document | Deleted | None:
+        async with self.sessions.begin() as session:
+            document = await _lock_document(session, document_id)
+            if document is None:
+                return Deleted()
+            if document.status is not DocumentStatus.READING_REGIONS:
+                return None
+            for (number, position), content in results.items():
+                values: dict[str, object] = {"model_reading": ModelReading.FAILED}
+                if content is not None:
+                    values = {
+                        "model_reading": None,
+                        "text": content.text,
+                        "table": content.table.model_dump(mode="json") if content.table else None,
+                        "read_by_model": content.read_by_model,
+                        "approximate": content.approximate,
+                    }
+                await session.execute(
+                    update(Element)
+                    .where(
+                        Element.document_id == document_id,
+                        Element.page_number == number,
+                        Element.position == position,
+                    )
+                    .values(**values)
+                )
+            document.status = DocumentStatus.BUILDING_TABLES
+            document.attempts = 0
+        return document
+
+    async def _record_usage(
+        self, document: Document, purpose: ModelPurpose, counter: TokenCounter, started: float
+    ) -> None:
+        if not counter.calls:
+            return
+        async with self.sessions.begin() as session:
+            session.add(
+                ModelUsage(
+                    document_id=document.id,
+                    owner_id=document.owner_id,
+                    purpose=purpose,
+                    calls=counter.calls,
+                    input_tokens=counter.input_tokens,
+                    cached_input_tokens=counter.cached_input_tokens,
+                    output_tokens=counter.output_tokens,
+                    cost_usd=cost_usd(counter, self.settings),
+                    duration_ms=round((time.monotonic() - started) * 1000),
+                )
+            )
 
     async def index_document(self, document_id: UUID) -> None:
         document = await self._claim_stage(document_id, DocumentStatus.INDEXING)
@@ -293,19 +415,43 @@ class Ingestion:
             f"the {limit} pages allowed. Delete documents to make room, then upload it again.",
         )
 
-    async def _pending_batches(self, document_id: UUID) -> list[list[int]]:
-        async with self.sessions() as session:
-            rows = await session.execute(
-                select(Page.number, Page.attempts)
-                .where(Page.document_id == document_id, Page.status == PageStatus.PENDING)
-                .order_by(Page.number)
+    async def _queue_pages(self, owner_id: str) -> None:
+        """Sends the user's next pages to the queue, keeping only a few of them there at once.
+
+        Users take turns: each has at most a few batches waiting, so a large upload does not make
+        everyone else's documents wait behind all of its pages.
+        """
+        async with self.sessions.begin() as session:
+            await lock_owner(session, owner_id)
+            owned = select(Document.id).where(
+                Document.owner_id == owner_id, Document.status == DocumentStatus.PARSING
             )
-            pages = rows.all()
-        fresh = [page.number for page in pages if page.attempts == 0]
-        # A page that was running when a worker died is retried alone, in case it was the cause.
-        suspect = [[page.number] for page in pages if page.attempts > 0]
-        size = self.settings.page_batch_size
-        return [list(batch) for batch in batched(fresh, size, strict=False)] + suspect
+            in_flight = await session.scalar(
+                select(func.count()).where(
+                    Page.document_id.in_(owned),
+                    Page.status.in_([PageStatus.QUEUED, PageStatus.PARSING]),
+                )
+            )
+            room = self.settings.max_queued_pages_per_user - (in_flight or 0)
+            if room <= 0:
+                return
+            rows = await session.execute(
+                select(Page.document_id, Page.number, Page.attempts)
+                .join(Document, Document.id == Page.document_id)
+                .where(Page.document_id.in_(owned), Page.status == PageStatus.PENDING)
+                .order_by(Document.created_at, Document.id, Page.number)
+                .limit(room)
+            )
+            pending = [(row.document_id, row.number, row.attempts) for row in rows.all()]
+            batches = _batches(pending, self.settings.page_batch_size)
+            for document_id, numbers in batches:
+                await session.execute(
+                    update(Page)
+                    .where(Page.document_id == document_id, Page.number.in_(numbers))
+                    .values(status=PageStatus.QUEUED)
+                )
+        for document_id, numbers in batches:
+            await enqueue_pages(self.broker, document_id, numbers)
 
     async def _claim_pages(
         self, document_id: UUID, numbers: list[int]
@@ -317,7 +463,7 @@ class Ingestion:
                 .where(
                     Page.document_id == document_id,
                     Page.number.in_(numbers),
-                    Page.status == PageStatus.PENDING,
+                    Page.status.in_([PageStatus.QUEUED, PageStatus.PENDING]),
                 )
                 .values(status=PageStatus.PARSING, attempts=Page.attempts + 1)
                 .returning(Page.number)
@@ -419,9 +565,11 @@ class Ingestion:
         document_id: UUID,
         pages: Sequence[Page],
         tables: Sequence[BuiltTable],
-        details: Sequence[Detail],
+        details: Sequence[Detail] | None,
         issues: Sequence[Issue],
+        readings: dict[tuple[int, int], ModelReading | None],
     ) -> Document | Deleted | None:
+        """Details that are None were read before and are kept."""
         async with self.sessions.begin() as session:
             document = await _lock_document(session, document_id)
             if document is None:
@@ -431,9 +579,6 @@ class Ingestion:
             await session.execute(delete(Table).where(Table.document_id == document_id))
             await session.execute(
                 delete(DocumentIssue).where(DocumentIssue.document_id == document_id)
-            )
-            await session.execute(
-                delete(DocumentDetail).where(DocumentDetail.document_id == document_id)
             )
             session.add_all(
                 Table(
@@ -450,16 +595,22 @@ class Ingestion:
                 )
                 for position, table in enumerate(tables)
             )
-            session.add_all(
-                DocumentDetail(
-                    document_id=document_id,
-                    position=position,
-                    name=detail.name,
-                    value=detail.value,
-                    page=detail.page,
+            if details is not None:
+                await session.execute(
+                    delete(DocumentDetail).where(DocumentDetail.document_id == document_id)
                 )
-                for position, detail in enumerate(details)
-            )
+                session.add_all(
+                    DocumentDetail(
+                        document_id=document_id,
+                        position=position,
+                        name=detail.name,
+                        value=detail.value,
+                        page=detail.page,
+                    )
+                    for position, detail in enumerate(details)
+                )
+                document.details_read = True
+            await _mark_readings(session, document_id, readings)
             session.add_all(
                 DocumentIssue(
                     document_id=document_id,
@@ -469,6 +620,7 @@ class Ingestion:
                     message=issue.message,
                     page=issue.page,
                     region=issue.region.model_dump() if issue.region else None,
+                    elements=issue.elements,
                 )
                 for position, issue in enumerate(issues)
             )
@@ -514,6 +666,7 @@ class Ingestion:
                                 DocumentStatus.INSPECTING,
                                 DocumentStatus.BUILDING_TABLES,
                                 DocumentStatus.INDEXING,
+                                DocumentStatus.READING_REGIONS,
                             ]
                         ),
                         Document.updated_at < func.now() - self.settings.stale_after,
@@ -542,14 +695,25 @@ class Ingestion:
         }
 
     async def _release_stale_pages(self) -> set[UUID]:
-        exhausted = Page.attempts >= self.settings.max_attempts
+        exhausted = (Page.attempts >= self.settings.max_attempts) & (
+            Page.status == PageStatus.PARSING
+        )
         async with self.sessions.begin() as session:
             pages = list(
                 await session.scalars(
                     update(Page)
                     .where(
-                        Page.status.in_([PageStatus.PENDING, PageStatus.PARSING]),
-                        Page.updated_at < func.now() - self.settings.stale_after,
+                        or_(
+                            and_(
+                                Page.status == PageStatus.PARSING,
+                                Page.updated_at < func.now() - self.settings.stale_after,
+                            ),
+                            # Waiting this long means its message was lost; waiting is not stale.
+                            and_(
+                                Page.status == PageStatus.QUEUED,
+                                Page.updated_at < func.now() - self.settings.requeue_after,
+                            ),
+                        )
                     )
                     .values(
                         status=case(
@@ -604,7 +768,9 @@ async def _finish_parsing(session: AsyncSession, document: Document) -> bool:
         await session.execute(
             select(
                 func.count(),
-                func.count().filter(Page.status.in_([PageStatus.PENDING, PageStatus.PARSING])),
+                func.count().filter(
+                    Page.status.in_([PageStatus.PENDING, PageStatus.QUEUED, PageStatus.PARSING])
+                ),
             ).where(Page.document_id == document.id)
         )
     ).one()
@@ -614,6 +780,40 @@ async def _finish_parsing(session: AsyncSession, document: Document) -> bool:
     document.status = DocumentStatus.BUILDING_TABLES
     document.attempts = 0
     return True
+
+
+def _batches(pages: Sequence[tuple[UUID, int, int]], size: int) -> list[tuple[UUID, list[int]]]:
+    """Fresh pages go in batches by document. A page that was running when a worker died goes
+    alone, in case it was the cause."""
+    batches: list[tuple[UUID, list[int]]] = []
+    fresh: dict[UUID, list[int]] = {}
+    for document_id, number, attempts in pages:
+        if attempts:
+            batches.append((document_id, [number]))
+        else:
+            fresh.setdefault(document_id, []).append(number)
+    for document_id, numbers in fresh.items():
+        batches += [(document_id, list(batch)) for batch in batched(numbers, size, strict=False)]
+    return batches
+
+
+async def _mark_readings(
+    session: AsyncSession, document_id: UUID, readings: dict[tuple[int, int], ModelReading | None]
+) -> None:
+    await session.execute(
+        update(Element).where(Element.document_id == document_id).values(model_reading=None)
+    )
+    for state in ModelReading:
+        keys = [key for key, value in readings.items() if value is state]
+        if keys:
+            await session.execute(
+                update(Element)
+                .where(
+                    Element.document_id == document_id,
+                    tuple_(Element.page_number, Element.position).in_(keys),
+                )
+                .values(model_reading=state)
+            )
 
 
 def _page_elements(pages: Sequence[Page], elements: dict[int, list[Element]]) -> list[PageElements]:
@@ -647,6 +847,7 @@ def _record_result(row: Page, page: ParsedPage | None, duration_ms: int) -> None
     row.turned = page.turned
     row.text_coverage = page.text_coverage
     row.unread = [region.model_dump() for region in page.unread]
+    row.missing_pictures = [region.model_dump() for region in page.missing_pictures]
     row.duration_ms = duration_ms
     row.error_code = None
     row.error_message = None

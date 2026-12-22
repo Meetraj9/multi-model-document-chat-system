@@ -65,7 +65,10 @@ class Draft:
         return (self.header + "".join(self.texts)).strip()
 
 
-def split_document(pages: Sequence[PageContent], tables: Sequence[TableContent]) -> list[Passage]:
+def split_document(
+    pages: Sequence[PageContent], tables: Sequence[TableContent], *, tables_pending: bool = False
+) -> list[Passage]:
+    """With tables pending, a table's place only ends the text around it, as its passages will."""
     passages: list[Passage] = []
     headings: dict[int, str] = {}
     parts = {
@@ -83,6 +86,8 @@ def split_document(pages: Sequence[PageContent], tables: Sequence[TableContent])
             part = parts.get((page.number, element.region.model_dump_json()))
             if element.kind is ElementKind.TABLE and part:
                 passages += _table_passages(*part, path)
+            elif element.kind is ElementKind.TABLE and tables_pending and element.table:
+                passages.append(Passage(Group(ChunkKind.TABLE, page.number), "", element.region))
             elif element.kind is ElementKind.TABLE and element.table:
                 cells = " ".join(cell.text.strip() for cell in element.table.cells)
                 passages += _sentences(body, cells, element.region, path)

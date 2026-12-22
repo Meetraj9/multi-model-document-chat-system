@@ -3,7 +3,6 @@ from typing import Any, cast
 
 from docchat_core.content import ElementContent, ElementKind, Region, TableCell, TableGrid
 from docchat_core.model_limits import SharedRateLimiter
-from docchat_worker.parsing import ParsedPage
 from docchat_worker.settings import WorkerSettings
 from docchat_worker.vision import ChartValue, FigureReading, TableReading, TextReading, VisionReader
 from langchain_core.language_models import BaseChatModel
@@ -37,18 +36,10 @@ class Model:
         return RunnableLambda(read)
 
 
-def page(*elements: ElementContent, confidence: float | None = None) -> ParsedPage:
-    image = BytesIO()
-    Image.new("RGB", (100, 100), "white").save(image, format="WEBP")
-    return ParsedPage(
-        number=1,
-        method=cast(Any, "ocr"),
-        width=100,
-        height=100,
-        image=image.getvalue(),
-        elements=list(elements),
-        ocr_confidence=confidence,
-    )
+def image() -> bytes:
+    body = BytesIO()
+    Image.new("RGB", (100, 100), "white").save(body, format="WEBP")
+    return body.getvalue()
 
 
 def element(kind: ElementKind, text: str = "", table: TableGrid | None = None) -> ElementContent:
@@ -81,51 +72,46 @@ def reader(model: Model) -> VisionReader:
     )
 
 
+async def read(model: Model, *elements: ElementContent) -> list[ElementContent | None]:
+    vision = reader(model)
+    return await vision.read(image(), elements, vision.counter())
+
+
 async def test_a_chart_is_described_with_its_values_marked_as_estimates() -> None:
     chart = FigureReading(
         kind="chart",
         description="Output by year.",
         values=[ChartValue(label="2024", series="Steel", value=525, unit="t")],
     )
-    model = Model({FigureReading: chart})
-    (improved,) = await reader(model).improve([page(element(ElementKind.FIGURE))])
-    (figure,) = improved.elements
+    (figure,) = await read(Model({FigureReading: chart}), element(ElementKind.FIGURE))
+    assert figure is not None
     assert figure.text == "Output by year.\n2024 (Steel): 525 t"
     assert (figure.read_by_model, figure.approximate) == (True, True)
-    assert figure.note.startswith("[Read from the page image by a model; its values are estimates")
 
 
-async def test_text_is_read_again_only_on_a_poorly_read_scan() -> None:
+async def test_text_is_copied_from_the_image() -> None:
     model = Model({TextReading: TextReading(text="Sodium 229.5 ppm")})
-    text = element(ElementKind.TEXT, "Sod1um 22g.5 pprn")
-    (good,) = await reader(model).improve([page(text, confidence=0.95)])
-    assert good.elements == [text]
-    (poor,) = await reader(model).improve([page(text, confidence=0.4)])
-    assert poor.elements[0].text == "Sodium 229.5 ppm"
-    assert poor.elements[0].read_by_model
+    (text,) = await read(model, element(ElementKind.TEXT, "Sod1um 22g.5 pprn"))
+    assert text is not None
+    assert (text.text, text.read_by_model) == ("Sodium 229.5 ppm", True)
 
 
-async def test_a_table_with_a_row_that_lost_its_label_is_read_again() -> None:
-    rows = [["Metal", "2023", "2024"], ["Steel", "420", "525"], ["", "80", "60"]]
-    doubtful = grid([*rows, ["Copper", "1", "2"], ["Tin", "3", "4"]])
+async def test_a_table_is_copied_row_by_row() -> None:
+    doubtful = grid([["Metal", "2023", "2024"], ["Steel", "420", "525"], ["", "80", "60"]])
     reading = TableReading(rows=[["Metal", "2023", "2024"], ["Steel", "420", "525"]], header_rows=1)
     model = Model({TableReading: reading})
-    (improved,) = await reader(model).improve([page(element(ElementKind.TABLE, table=doubtful))])
-    table = improved.elements[0].table
-    assert model.asked == ["TableReading"]
-    assert table is not None and table.row_count == 2
-    assert [cell.text for cell in table.cells if cell.row == 1] == ["Steel", "420", "525"]
+    (read_table,) = await read(model, element(ElementKind.TABLE, table=doubtful))
+    assert read_table is not None and read_table.table is not None
+    assert read_table.table.row_count == 2
+    assert [cell.text for cell in read_table.table.cells if cell.row == 1] == [
+        "Steel",
+        "420",
+        "525",
+    ]
 
 
-async def test_a_clean_table_is_left_to_the_parser() -> None:
-    model = Model({})
-    clean = grid([["Metal", "2023", "2024"], ["Steel", "420", "525"], ["Copper", "80", "60"]])
-    await reader(model).improve([page(element(ElementKind.TABLE, table=clean))])
-    assert model.asked == []
-
-
-async def test_a_failed_reading_keeps_what_the_parser_read() -> None:
-    model = Model({FigureReading: RuntimeError("unavailable")})
-    figure = element(ElementKind.FIGURE)
-    (kept,) = await reader(model).improve([page(figure)])
-    assert kept.elements == [figure]
+async def test_a_failed_reading_is_returned_as_none_beside_the_others() -> None:
+    model = Model({FigureReading: RuntimeError("unavailable"), TextReading: TextReading(text="x")})
+    results = await read(model, element(ElementKind.FIGURE), element(ElementKind.TEXT, "y"))
+    assert results[0] is None
+    assert results[1] is not None and results[1].text == "x"

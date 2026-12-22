@@ -11,14 +11,17 @@ from uuid import UUID, uuid4
 
 import pypdfium2 as pdfium
 import pytest
+from docchat_core.chunks import Chunk
 from docchat_core.content import ElementContent, ElementKind, Region
 from docchat_core.database import SessionFactory
 from docchat_core.documents import (
     Document,
     DocumentDetail,
+    DocumentIssue,
     DocumentStatus,
     Element,
     MediaType,
+    ModelReading,
     Page,
     PageMethod,
     PageStatus,
@@ -27,11 +30,13 @@ from docchat_core.documents import (
 from docchat_core.embedding import EmbeddingClient, EmbeddingError, EmbeddingsResponse
 from docchat_core.events import DocumentEvent, IngestionEvents
 from docchat_core.index import ChunkIndex
-from docchat_core.issues import Issue
+from docchat_core.issues import Issue, IssueKind
+from docchat_core.model_limits import SharedRateLimiter, TokenCounter
 from docchat_core.queue import TaskName
 from docchat_core.search import search_passages
 from docchat_core.settings import CoreSettings
 from docchat_core.storage import FileStorage, Folder, StorageError
+from docchat_core.usage import ModelPurpose, ModelUsage
 from docchat_worker.details import Detail, DetailsReader, PageText
 from docchat_worker.indexing import DocumentIndexer
 from docchat_worker.ingestion import Deleted, Ingestion
@@ -75,6 +80,8 @@ class StubParser:
     # What each page shows. By default every page of every test is different.
     contents: dict[int, str] = field(default_factory=dict)
     run: str = field(default_factory=lambda: uuid4().hex)
+    # Pages that also show a figure.
+    figures: set[int] = field(default_factory=set)
 
     def preview(
         self, path: Path, media_type: MediaType, numbers: list[int]
@@ -96,26 +103,31 @@ class StubParser:
         numbers = list(previews) or list(range(1, 2 + self.extra_pages))
         self.parsed += numbers
         return [
-            replace(parsed_page(number), content_key=self.key(number) if previews else None)
+            replace(
+                parsed_page(number, figure=number in self.figures),
+                content_key=self.key(number) if previews else None,
+            )
             for number in numbers
             if number not in self.unreadable
         ]
 
 
-def parsed_page(number: int) -> ParsedPage:
+def parsed_page(number: int, *, figure: bool = False) -> ParsedPage:
+    text = ElementContent(
+        kind=ElementKind.TEXT,
+        text=f"page {number}",
+        region=Region(left=0, top=0, right=1, bottom=0.5),
+    )
+    chart = ElementContent(
+        kind=ElementKind.FIGURE, text="", region=Region(left=0, top=0.5, right=1, bottom=1)
+    )
     return ParsedPage(
         number=number,
         method=PageMethod.DIGITAL,
         width=100,
         height=100,
         image=b"image",
-        elements=[
-            ElementContent(
-                kind=ElementKind.TEXT,
-                text=f"page {number}",
-                region=Region(left=0, top=0, right=1, bottom=1),
-            )
-        ],
+        elements=[text, chart] if figure else [text],
     )
 
 
@@ -153,7 +165,9 @@ async def ingestion(
     embedder: StubEmbedder,
     index: ChunkIndex,
 ) -> AsyncIterator[Ingestion]:
-    settings = WorkerSettings(page_batch_size=2, max_attempts=3, index_batch_size=2)
+    settings = WorkerSettings(
+        page_batch_size=2, max_attempts=3, index_batch_size=2, max_queued_pages_per_user=100
+    )
     yield Ingestion(
         settings=settings,
         sessions=sessions,
@@ -207,8 +221,10 @@ async def process(ingestion: Ingestion, document_id: UUID) -> None:
     broker = cast(RecordingBroker, ingestion.broker)
     broker.jobs.clear()
     await ingestion.process_document(document_id)
-    for batch in broker.take_page_batches():
-        await ingestion.parse_pages(document_id, batch)
+    while batches := broker.take_page_batches():
+        for batch in batches:
+            await ingestion.parse_pages(document_id, batch)
+            await asyncio.gather(*ingestion.indexing_ahead)
     await ingestion.build_tables(document_id)
     await ingestion.index_document(document_id)
 
@@ -223,7 +239,8 @@ async def load(ingestion: Ingestion, document_id: UUID) -> tuple[Document, list[
 
 
 async def make_stale(ingestion: Ingestion) -> None:
-    old = datetime.now(UTC) - ingestion.settings.stale_after * 2
+    settings = ingestion.settings
+    old = datetime.now(UTC) - max(settings.stale_after, settings.requeue_after) * 2
     async with ingestion.sessions.begin() as session:
         await session.execute(update(Document).values(updated_at=old))
         await session.execute(update(Page).values(updated_at=old))
@@ -278,7 +295,7 @@ async def test_only_unfinished_pages_are_parsed_again_after_a_crash(
     await ingestion.process_document(document_id)
     batches = broker.take_page_batches()
     # Page 3 was running when the worker died, so it is not batched with others.
-    assert batches == [[4], [3]]
+    assert batches == [[3], [4]]
     for batch in batches:
         await ingestion.parse_pages(document_id, batch)
     await ingestion.build_tables(document_id)
@@ -547,6 +564,34 @@ async def test_repeated_text_is_embedded_once(ingestion: Ingestion, embedder: St
     assert len(await search(ingestion, "page", owner="b")) == 4
 
 
+async def test_pages_are_embedded_while_later_pages_are_parsed(
+    ingestion: Ingestion, broker: RecordingBroker, embedder: StubEmbedder
+) -> None:
+    document_id = await add_document(ingestion, pages=5)
+    await ingestion.process_document(document_id)
+    first, *rest = broker.take_page_batches()
+    await ingestion.parse_pages(document_id, first)
+    await asyncio.gather(*ingestion.indexing_ahead)
+    assert sorted(embedder.embedded) == ["page 1", "page 2"]
+    assert await search(ingestion, "page 1") == []
+    embedder.embedded.clear()
+
+    for batch in rest:
+        await ingestion.parse_pages(document_id, batch)
+        await asyncio.gather(*ingestion.indexing_ahead)
+    await ingestion.build_tables(document_id)
+    await ingestion.index_document(document_id)
+    assert sorted(embedder.embedded) == ["page 3", "page 4", "page 5"]
+    found = await ingestion.index.search(
+        user_id="owner", query="page", document_ids=None, kinds=None, limit=20
+    )
+    async with ingestion.sessions() as session:
+        chunks = set(
+            await session.scalars(select(Chunk.id).where(Chunk.document_id == document_id))
+        )
+    assert {passage.id for passage in found} == chunks
+
+
 async def test_indexing_waits_while_the_embedding_service_is_down(
     ingestion: Ingestion, embedder: StubEmbedder, broker: RecordingBroker
 ) -> None:
@@ -604,9 +649,16 @@ async def test_deleting_a_document_while_it_is_indexed_leaves_nothing_behind(
             await session.execute(delete(Document).where(Document.id == document_id))
         return await embed(texts)
 
+    # Nothing is embedded ahead, so every embedding belongs to the final indexing.
+    async with ingestion.sessions.begin() as session:
+        await session.execute(
+            update(Document).where(Document.id == document_id).values(indexed_ahead=5)
+        )
     monkeypatch.setattr(embedder, "embed", embed_and_delete)
     await process(ingestion, document_id)
-    assert len(embedder.embedded) == ingestion.settings.index_batch_size
+    # Batches sent together finish, and nothing is sent after them.
+    settings = ingestion.settings
+    assert len(embedder.embedded) == settings.index_batch_size * settings.index_concurrency
     monkeypatch.undo()
     found = await ingestion.index.search(
         user_id="owner", query="page", document_ids=None, kinds=None, limit=10
@@ -664,40 +716,165 @@ async def test_documents_cannot_pass_the_page_limit_together(ingestion: Ingestio
     assert refused.error_message and "3 pages" in refused.error_message
 
 
+@dataclass
 class StubVision:
-    async def improve(self, pages: list[ParsedPage]) -> list[ParsedPage]:
-        update = {"read_by_model": True, "approximate": True}
-        return [
-            replace(page, elements=[element.model_copy(update=update) for element in page.elements])
-            for page in pages
-        ]
+    reads: bool = True
+
+    def counter(self) -> TokenCounter:
+        return TokenCounter(cast(SharedRateLimiter, StubLimiter()))
+
+    async def read(
+        self, image: bytes, elements: list[ElementContent], counter: TokenCounter
+    ) -> list[ElementContent | None]:
+        counter.calls += len(elements)
+        counter.input_tokens += 1000 * len(elements)
+        update = {"text": "a chart", "read_by_model": True, "approximate": True}
+        return [element.model_copy(update=update) if self.reads else None for element in elements]
 
 
+class StubLimiter:
+    async def add_tokens(self, count: int) -> None:
+        pass
+
+
+@dataclass
 class StubDetails:
-    async def read(self, pages: list[PageText]) -> tuple[list[Detail], list[Issue]]:
+    asked: int = 0
+
+    def counter(self) -> TokenCounter:
+        return TokenCounter(cast(SharedRateLimiter, StubLimiter()))
+
+    async def read(
+        self, pages: list[PageText], counter: TokenCounter
+    ) -> tuple[list[Detail], list[Issue]]:
+        self.asked += 1
+        counter.calls += 1
+        counter.output_tokens += 100
         return [Detail(name="title", value=pages[0].text, page=pages[0].number)], []
 
 
-async def test_model_readings_and_details_are_stored_and_reused(ingestion: Ingestion) -> None:
+async def request_regions(ingestion: Ingestion, document_id: UUID) -> None:
+    async with ingestion.sessions.begin() as session:
+        await session.execute(
+            update(Element)
+            .where(Element.document_id == document_id, Element.model_reading.is_not(None))
+            .values(model_reading=ModelReading.REQUESTED)
+        )
+        await session.execute(
+            update(Document)
+            .where(Document.id == document_id)
+            .values(status=DocumentStatus.READING_REGIONS)
+        )
+    broker = cast(RecordingBroker, ingestion.broker)
+    broker.jobs.clear()
+    await ingestion.process_document(document_id)
+    assert [job.task_name for job in broker.jobs] == [TaskName.READ_REGIONS]
+    await ingestion.read_regions(document_id)
+    await ingestion.build_tables(document_id)
+    await ingestion.index_document(document_id)
+
+
+async def issues_of(ingestion: Ingestion, document_id: UUID) -> dict[IssueKind, list[int]]:
+    async with ingestion.sessions() as session:
+        issues = await session.scalars(
+            select(DocumentIssue).where(DocumentIssue.document_id == document_id)
+        )
+        return {issue.kind: issue.elements for issue in issues}
+
+
+async def test_figures_are_offered_to_the_model_and_read_only_when_asked(
+    ingestion: Ingestion, parser: StubParser
+) -> None:
+    vision, details = StubVision(), StubDetails()
+    ingestion = replace(
+        ingestion,
+        vision=cast(VisionReader, vision),
+        details=cast(DetailsReader, details),
+    )
+    parser.figures = {1}
+    document_id = await add_document(ingestion, pages=2)
+    await process(ingestion, document_id)
+
+    async with ingestion.sessions() as session:
+        figure = await session.scalar(
+            select(Element).where(
+                Element.document_id == document_id, Element.kind == ElementKind.FIGURE
+            )
+        )
+        assert figure is not None
+        assert (figure.read_by_model, figure.model_reading) == (False, ModelReading.SUGGESTED)
+    assert (await issues_of(ingestion, document_id))[IssueKind.FIGURE_NOT_READ] == [figure.position]
+
+    vision.reads = False
+    await request_regions(ingestion, document_id)
+    issues = await issues_of(ingestion, document_id)
+    assert issues[IssueKind.MODEL_READING_FAILED] == [figure.position]
+
+    vision.reads = True
+    await request_regions(ingestion, document_id)
+    document, _ = await load(ingestion, document_id)
+    assert document.status is DocumentStatus.COMPLETED
+    async with ingestion.sessions() as session:
+        read = await session.get_one(Element, (document_id, 1, figure.position))
+        assert (read.text, read.read_by_model, read.model_reading) == ("a chart", True, None)
+        runs = await session.scalars(
+            select(ModelUsage).where(ModelUsage.document_id == document_id)
+        )
+        used = sorted((run.purpose, run.calls) for run in runs)
+    assert IssueKind.FIGURE_NOT_READ not in await issues_of(ingestion, document_id)
+    # The details are read once, not again when tables are rebuilt after a reading.
+    assert details.asked == 1
+    assert used == [
+        (ModelPurpose.DETAILS, 1),
+        (ModelPurpose.REGIONS, 1),
+        (ModelPurpose.REGIONS, 1),
+    ]
+
+
+async def test_model_readings_and_details_are_reused(
+    ingestion: Ingestion, parser: StubParser
+) -> None:
     ingestion = replace(
         ingestion,
         vision=cast(VisionReader, StubVision()),
         details=cast(DetailsReader, StubDetails()),
     )
+    parser.figures = {1}
     first = await add_document(ingestion, pages=2, owner="a", sha256="2" * 64)
     await process(ingestion, first)
+    await request_regions(ingestion, first)
     second = await add_document(ingestion, pages=2, owner="b", sha256="2" * 64)
     await process(ingestion, second)
 
     async with ingestion.sessions() as session:
         for document_id in (first, second):
             elements = await session.scalars(
-                select(Element).where(Element.document_id == document_id)
+                select(Element)
+                .where(Element.document_id == document_id)
+                .order_by(Element.page_number, Element.position)
             )
-            assert [(e.content.read_by_model, e.content.approximate) for e in elements] == [
-                (True, True)
-            ] * 2
+            assert [e.content.read_by_model for e in elements] == [False, True, False]
             details = await session.scalars(
                 select(DocumentDetail).where(DocumentDetail.document_id == document_id)
             )
             assert [(d.name, d.value, d.page) for d in details] == [("title", "page 1", 1)]
+
+
+async def test_users_take_turns_in_the_queue(ingestion: Ingestion, broker: RecordingBroker) -> None:
+    ingestion = replace(
+        ingestion, settings=ingestion.settings.model_copy(update={"max_queued_pages_per_user": 4})
+    )
+    large = await add_document(ingestion, pages=10, owner="a")
+    await ingestion.process_document(large)
+    assert broker.take_page_batches() == [[1, 2], [3, 4]]
+    small = await add_document(ingestion, pages=2, owner="b")
+    await ingestion.process_document(small)
+    # The second user's pages wait behind two batches, not behind all ten pages.
+    assert broker.take_page_batches() == [[1, 2]]
+
+    await ingestion.parse_pages(large, [1, 2])
+    assert broker.take_page_batches() == [[5, 6]]
+
+    # A page waiting in the queue is not handed out again while its message may still come.
+    await ingestion.release_stale_work()
+    assert not broker.jobs

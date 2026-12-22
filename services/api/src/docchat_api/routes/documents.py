@@ -15,12 +15,18 @@ from docchat_api.errors import api_error, limit_error
 from docchat_api.file_types import SIGNATURE_BYTES, detect_media_type
 from docchat_api.limits import LimitReachedError
 from docchat_api.schemas import (
+    DetailResponse,
     DocumentPage,
     DocumentResponse,
+    DocumentUsageResponse,
     ErrorResponse,
     IssueResponse,
+    ModelRunResponse,
     PageContentResponse,
     PageResponse,
+    ReadRegionsRequest,
+    RegionOffer,
+    RegionRef,
     TableContentResponse,
     TableResponse,
 )
@@ -124,6 +130,66 @@ async def retry_document(document: OwnedDocument, resources: ResourcesDep) -> Do
             "Nothing in this document failed in a way that a retry can fix.",
         )
     return DocumentResponse.model_validate(retried)
+
+
+@router.get("/{document_id}/regions", responses=NOT_FOUND)
+async def list_regions(document: OwnedDocument, resources: ResourcesDep) -> RegionOffer:
+    offered = await documents.offered_regions(resources, document.id)
+    return RegionOffer(
+        regions=[RegionRef(page=page, position=position) for page, position in offered],
+        cost_per_region_usd=await documents.region_cost(resources),
+    )
+
+
+@router.post(
+    "/{document_id}/regions",
+    status_code=status.HTTP_202_ACCEPTED,
+    responses={**NOT_FOUND, status.HTTP_409_CONFLICT: {"model": ErrorResponse}},
+)
+async def read_regions(
+    body: ReadRegionsRequest, document: OwnedDocument, resources: ResourcesDep
+) -> DocumentResponse:
+    """Has the vision model read regions that the parser read poorly, then updates the document.
+
+    The document is unavailable to questions until its tables and passages are rebuilt."""
+    regions = None if body.regions is None else [(ref.page, ref.position) for ref in body.regions]
+    started = await documents.read_regions(resources, document.id, regions)
+    if started is None:
+        raise api_error(
+            status.HTTP_409_CONFLICT,
+            "nothing_to_read",
+            "The document is still being processed, or none of these regions can be read.",
+        )
+    return DocumentResponse.model_validate(started)
+
+
+@router.get("/{document_id}/usage", responses=NOT_FOUND)
+async def get_usage(document: OwnedDocument, resources: ResourcesDep) -> DocumentUsageResponse:
+    runs = await documents.list_model_runs(resources, document.id)
+    return DocumentUsageResponse(
+        cost_usd=sum(run.cost_usd for run in runs),
+        runs=[ModelRunResponse.model_validate(run) for run in runs],
+    )
+
+
+@router.get(
+    "/{document_id}/file",
+    response_class=StreamingResponse,
+    responses={
+        **NOT_FOUND,
+        status.HTTP_200_OK: {"content": {media_type.value: {} for media_type in MediaType}},
+    },
+)
+async def get_file(document: OwnedDocument, resources: ResourcesDep) -> StreamingResponse:
+    return StreamingResponse(
+        resources.storage.stream(document.original_key), media_type=document.media_type.value
+    )
+
+
+@router.get("/{document_id}/details", responses=NOT_FOUND)
+async def list_details(document: OwnedDocument, resources: ResourcesDep) -> list[DetailResponse]:
+    details = await documents.list_details(resources, document.id)
+    return [DetailResponse.model_validate(detail) for detail in details]
 
 
 @router.get("/{document_id}/pages", responses=NOT_FOUND)

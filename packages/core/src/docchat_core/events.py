@@ -125,22 +125,25 @@ class EventLog[E: BaseModel]:
         return f"{self._prefix}:{subject}"
 
 
+INGESTION_EVENTS: Mapping[str, type[IngestionEvent]] = {
+    "document": DocumentEvent,
+    "page": PageEvent,
+}
+ANSWER_EVENTS: Mapping[str, type[AnswerEvent]] = {
+    "status": StatusEvent,
+    "claim": ClaimEvent,
+    "chart": ChartEvent,
+    "refusal": RefusalEvent,
+    "done": DoneEvent,
+    "error": ErrorEvent,
+}
+
+
 class IngestionEvents(EventLog[IngestionEvent]):
     def __init__(self, redis: Redis) -> None:
-        super().__init__(redis, "events:documents", {"document": DocumentEvent, "page": PageEvent})
+        super().__init__(redis, "events:documents", INGESTION_EVENTS)
 
 
 class AnswerEvents(EventLog[AnswerEvent]):
     def __init__(self, redis: Redis) -> None:
-        super().__init__(
-            redis,
-            "events:messages",
-            {
-                "status": StatusEvent,
-                "claim": ClaimEvent,
-                "chart": ChartEvent,
-                "refusal": RefusalEvent,
-                "done": DoneEvent,
-                "error": ErrorEvent,
-            },
-        )
+        super().__init__(redis, "events:messages", ANSWER_EVENTS)

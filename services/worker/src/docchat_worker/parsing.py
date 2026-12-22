@@ -46,7 +46,7 @@ from docchat_worker.unread import find_unread_text
 logger = logging.getLogger(__name__)
 
 # Raise this when a change here alters stored pages, so that older results are not reused.
-_REVISION = 3
+_REVISION = 4
 
 _INK_CONTRAST = 32
 _LONG_PAGE_EDGE_INCHES = 11
@@ -82,6 +82,7 @@ class ParsedPage:
     rotation: int = 0
     turned: int = 0
     unread: list[Region] = field(default_factory=list)
+    missing_pictures: list[Region] = field(default_factory=list)
 
 
 @dataclass(frozen=True)
@@ -117,8 +118,9 @@ class PageParser:
                 InputFormat.PDF: PdfFormatOption(pipeline_options=paged),
                 InputFormat.IMAGE: ImageFormatOption(pipeline_options=paged),
                 # Rendering is what gives HTML elements a page and a position.
+                # Images inside the file are loaded; those on other websites are not fetched.
                 InputFormat.HTML: HTMLFormatOption(
-                    backend_options=HTMLBackendOptions(render_page=True)
+                    backend_options=HTMLBackendOptions(render_page=True, fetch_images=True)
                 ),
             },
         )
@@ -221,7 +223,7 @@ class PageParser:
         for error in result.errors:
             logger.warning("Parser error on pages %s: %s", run or "all", error.error_message)
 
-        elements = _elements_by_page(result.document)
+        elements, missing = _elements_by_page(result.document, html=run is None)
         scanned = {page.page_no: page for page in result.pages}
         pages = []
         for number, page in result.document.pages.items():
@@ -249,6 +251,7 @@ class PageParser:
                     text_coverage=_text_coverage(source_text, found),
                     rotation=_rotation(scanned.get(number)),
                     unread=_unread_text(preview, scanned.get(number), found) if preview else [],
+                    missing_pictures=missing.get(number, []),
                 )
             )
         return pages
@@ -398,8 +401,12 @@ def _ocr_confidence(result: ConversionResult, number: int) -> float | None:
     return None if scores is None or math.isnan(scores.ocr_score) else scores.ocr_score
 
 
-def _elements_by_page(document: DoclingDocument) -> dict[int, list[ElementContent]]:
+def _elements_by_page(
+    document: DoclingDocument, *, html: bool
+) -> tuple[dict[int, list[ElementContent]], dict[int, list[Region]]]:
+    """Also returns the places of HTML pictures whose image was not loaded."""
     pages: dict[int, list[ElementContent]] = {}
+    missing: dict[int, list[Region]] = {}
     last_place = (1, Region(left=0, top=0, right=1, bottom=1))
     items = document.iterate_items(
         traverse_pictures=True,
@@ -416,6 +423,9 @@ def _elements_by_page(document: DoclingDocument) -> dict[int, list[ElementConten
             # Content without a position is kept beside the element before it.
             places = [(*last_place, (0, 0))]
         for number, region, (start, end) in places:
+            if html and isinstance(item, PictureItem) and item.image is None:
+                missing.setdefault(number, []).append(region)
+                continue
             text = item.text if isinstance(item, TextItem) else ""
             if len(places) > 1:
                 text = text[start:end]
@@ -423,7 +433,7 @@ def _elements_by_page(document: DoclingDocument) -> dict[int, list[ElementConten
             if element is not None:
                 pages.setdefault(number, []).append(element)
             last_place = (number, region)
-    return pages
+    return pages, missing
 
 
 def _is_table_cell_text(document: DoclingDocument, item: DocItem) -> bool:

@@ -13,6 +13,7 @@ class TaskName(StrEnum):
     PARSE_PAGES = "documents.parse_pages"
     BUILD_TABLES = "documents.build_tables"
     INDEX_DOCUMENT = "documents.index"
+    READ_REGIONS = "documents.read_regions"
 
 
 def create_broker(settings: CoreSettings) -> RedisStreamBroker:
@@ -45,3 +46,7 @@ async def enqueue_tables(broker: AsyncBroker, document_id: UUID) -> None:
 
 async def enqueue_indexing(broker: AsyncBroker, document_id: UUID) -> None:
     await _enqueue(broker, TaskName.INDEX_DOCUMENT, document_id=str(document_id))
+
+
+async def enqueue_regions(broker: AsyncBroker, document_id: UUID) -> None:
+    await _enqueue(broker, TaskName.READ_REGIONS, document_id=str(document_id))

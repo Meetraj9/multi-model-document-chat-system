@@ -510,28 +510,27 @@
     {
       "clientId": "docchat-web",
       "name": "Web application",
-      "publicClient": true,
+      "publicClient": false,
       "standardFlowEnabled": true,
       "directAccessGrantsEnabled": false,
       "redirectUris": [
-        "${WEB_URL}/*"
+        "${SITE_URL}/session/callback"
       ],
-      "webOrigins": [
-        "${WEB_URL}"
-      ],
+      "webOrigins": [],
       "attributes": {
         "pkce.code.challenge.method": "S256",
-        "post.logout.redirect.uris": "${WEB_URL}/*"
+        "post.logout.redirect.uris": "${SITE_URL}/"
       },
       "defaultClientScopes": [
         "basic",
         "profile",
         "email",
         "roles",
-        "web-origins",
         "docchat-api"
       ],
-      "optionalClientScopes": []
+      "optionalClientScopes": [],
+      "clientAuthenticatorType": "client-secret",
+      "secret": "${KEYCLOAK_WEB_SECRET}"
     },
     {
       "clientId": "docchat-ai",

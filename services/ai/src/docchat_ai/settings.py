@@ -12,10 +12,6 @@ class AiSettings(CoreSettings):
     model_timeout_seconds: float = 120
     # The client waits as long as the provider asks for before each new attempt.
     model_max_retries: int = 4
-    # US dollars for one million tokens.
-    model_input_price: float = 0.10
-    model_cached_input_price: float = 0.01
-    model_output_price: float = 0.50
 
     # Shared by every replica, for the whole provider account.
     model_requests_per_minute: int = 300

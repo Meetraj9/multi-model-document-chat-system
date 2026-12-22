@@ -1,12 +1,19 @@
 from collections.abc import Sequence
 
 from docchat_core.content import ElementKind, Region
-from docchat_core.documents import Element, Page, PageMethod, PageStatus
+from docchat_core.documents import Element, ModelReading, Page, PageMethod, PageStatus
 from docchat_core.issues import Issue, IssueKind, Severity
 
 from docchat_worker.settings import WorkerSettings
 
 _TEXT = frozenset({ElementKind.TEXT, ElementKind.HEADING, ElementKind.LIST_ITEM, ElementKind.TABLE})
+_READ_AGAIN = frozenset(
+    {ElementKind.TEXT, ElementKind.HEADING, ElementKind.LIST_ITEM, ElementKind.CAPTION}
+)
+# What the table checks report when the parser's reading of a table is probably wrong.
+_DOUBTFUL_TABLE = frozenset(
+    {IssueKind.VALUES_IN_HEADER, IssueKind.MISSING_LABEL, IssueKind.MERGED_CELLS}
+)
 _MODEL_READ = {
     False: "This was read from the page image by a model, so it may contain reading errors.",
     True: "This chart was read by a model, so its values are estimates.",
@@ -34,7 +41,7 @@ def _check_page(page: Page, elements: list[Element], settings: WorkerSettings) -
         return []
 
     issues = []
-    if not elements:
+    if not elements and not page.missing_pictures:
         message = "This page is not blank, but nothing could be read from it."
         issues.append(issue(IssueKind.NO_CONTENT, Severity.ERROR, message))
     elif page.text_coverage is not None and page.text_coverage < settings.min_text_coverage:
@@ -71,14 +78,37 @@ def _check_page(page: Page, elements: list[Element], settings: WorkerSettings) -
         issues.append(issue(IssueKind.TURNED_PAGE, Severity.INFO, message))
     issues += [
         Issue(
+            kind=IssueKind.PICTURE_NOT_LOADED,
+            severity=Severity.INFO,
+            message="This picture is on another website, which is not loaded, so it was not read.",
+            page=page.number,
+            region=Region.model_validate(region),
+        )
+        for region in page.missing_pictures
+    ]
+    issues += [
+        Issue(
             kind=IssueKind.FIGURE_NOT_READ,
             severity=Severity.INFO,
             message="The contents of this figure were not read.",
             page=page.number,
             region=element.content.region,
+            elements=[element.position],
         )
         for element in elements
         if element.kind is ElementKind.FIGURE and not element.content.read_by_model
+    ]
+    issues += [
+        Issue(
+            kind=IssueKind.MODEL_READING_FAILED,
+            severity=Severity.WARNING,
+            message="The model could not read this. You can ask it to try again.",
+            page=page.number,
+            region=element.content.region,
+            elements=[element.position],
+        )
+        for element in elements
+        if element.model_reading is ModelReading.FAILED
     ]
     issues += [
         Issue(
@@ -92,3 +122,47 @@ def _check_page(page: Page, elements: list[Element], settings: WorkerSettings) -
         if element.content.read_by_model
     ]
     return issues
+
+
+def link_to_elements(issues: Sequence[Issue], elements: dict[int, list[Element]]) -> list[Issue]:
+    """Names, on each issue the model could resolve, the elements it would read from the image."""
+    linked = []
+    for issue in issues:
+        found = [
+            element.position
+            for element in elements.get(issue.page or 0, [])
+            if not element.read_by_model and _resolves(issue, element)
+        ]
+        merged = sorted({*issue.elements, *found})
+        linked.append(issue.model_copy(update={"elements": merged}))
+    return linked
+
+
+def model_readings(
+    issues: Sequence[Issue], elements: dict[int, list[Element]]
+) -> dict[tuple[int, int], ModelReading | None]:
+    """What each element should be marked with: read by the model on request, or not needed."""
+    wanted = {(issue.page, position) for issue in issues for position in issue.elements}
+    return {
+        (number, element.position): (
+            None
+            if element.read_by_model or (number, element.position) not in wanted
+            else ModelReading.FAILED
+            if element.model_reading is ModelReading.FAILED
+            else ModelReading.SUGGESTED
+        )
+        for number, page_elements in elements.items()
+        for element in page_elements
+    }
+
+
+def _resolves(issue: Issue, element: Element) -> bool:
+    if issue.kind is IssueKind.LOW_OCR_CONFIDENCE:
+        return element.kind in _READ_AGAIN or element.table is not None
+    if issue.kind in _DOUBTFUL_TABLE and element.table is not None and issue.region:
+        centre_x = (issue.region.left + issue.region.right) / 2
+        centre_y = (issue.region.top + issue.region.bottom) / 2
+        return (
+            element.left <= centre_x <= element.right and element.top <= centre_y <= element.bottom
+        )
+    return False

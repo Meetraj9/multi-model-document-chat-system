@@ -58,6 +58,8 @@ class IndexedChunk(BaseModel):
     kind: ChunkKind
     content_key: str
     text: str
+    # Indexed ahead of its document, so that its vector is ready; never found by a search.
+    ready: bool = True
 
 
 class ScoredChunk(BaseModel):
@@ -146,6 +148,13 @@ class ChunkIndex:
                 ),
             )
 
+    async def remove_not_ready(self, document_id: UUID) -> None:
+        async with _reported():
+            collection = await self._collection(await self._embedder.model_info())
+            await self._delete(
+                collection, Filter(must=[_matches("document_id", str(document_id)), _NOT_READY])
+            )
+
     async def remove_document(self, document_id: UUID) -> None:
         async with _reported():
             for collection in await self._collections():
@@ -171,7 +180,7 @@ class ChunkIndex:
                 conditions.append(_matches("document_id", [str(value) for value in document_ids]))
             if kinds is not None:
                 conditions.append(_matches("kind", list(kinds)))
-            allowed = Filter(must=conditions)
+            allowed = Filter(must=conditions, must_not=[_NOT_READY])
             candidates = max(self._candidates, limit)
             response = await self._client.query_points(
                 collection,
@@ -187,7 +196,9 @@ class ChunkIndex:
                         using=_KEYWORDS,
                         filter=allowed,
                         # How rare a word is depends on this user's passages only.
-                        params=SearchParams(idf=IdfCorpusParams(corpus=Filter(must=[owned]))),
+                        params=SearchParams(
+                            idf=IdfCorpusParams(corpus=Filter(must=[owned], must_not=[_NOT_READY]))
+                        ),
                         limit=candidates,
                     ),
                 ],
@@ -224,6 +235,7 @@ class ChunkIndex:
         )
         for field in ("document_id", "kind", "content_key"):
             await self._client.create_payload_index(name, field, PayloadSchemaType.KEYWORD)
+        await self._client.create_payload_index(name, "ready", PayloadSchemaType.BOOL)
         self._ready.add(name)
         return name
 
@@ -256,6 +268,9 @@ class ChunkIndex:
 
     async def close(self) -> None:
         await self._client.close()
+
+
+_NOT_READY = FieldCondition(key="ready", match=MatchValue(value=False))
 
 
 def _matches(field: str, value: str | list[str]) -> FieldCondition:

@@ -15,3 +15,7 @@ mlruns/
 CLAUDE.md
 skills-lock.json
 *.docx
+
+# Agent guidance written by Next.js tooling
+web/AGENTS.md
+web/CLAUDE.md

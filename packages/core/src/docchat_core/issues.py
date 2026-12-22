@@ -23,6 +23,8 @@ class IssueKind(StrEnum):
     AMBIGUOUS_NUMBERS = "ambiguous_numbers"
     UNCERTAIN_JOIN = "uncertain_join"
     FIGURE_NOT_READ = "figure_not_read"
+    PICTURE_NOT_LOADED = "picture_not_loaded"
+    MODEL_READING_FAILED = "model_reading_failed"
     READ_BY_MODEL = "read_by_model"
     DETAILS_NOT_READ = "details_not_read"
 
@@ -42,3 +44,5 @@ class Issue(BaseModel):
     message: str
     page: int | None = None
     region: Region | None = None
+    # Positions of the elements on the page that the model could read to resolve it.
+    elements: list[int] = []

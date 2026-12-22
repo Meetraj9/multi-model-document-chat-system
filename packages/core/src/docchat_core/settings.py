@@ -23,6 +23,11 @@ class CoreSettings(BaseSettings):
     # A batch of long passages can take a while on a busy CPU.
     embedding_timeout_seconds: float = 180
 
+    # US dollars for one million tokens of the provider's model.
+    model_input_price: float = 0.10
+    model_cached_input_price: float = 0.01
+    model_output_price: float = 0.50
+
     # Traces are written only if an address is set.
     mlflow_tracking_uri: str | None = None
     mlflow_experiment: str = "docchat"

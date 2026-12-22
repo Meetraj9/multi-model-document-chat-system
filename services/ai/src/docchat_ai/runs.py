@@ -29,6 +29,7 @@ from docchat_core.events import (
 )
 from docchat_core.model_limits import SharedRateLimiter, TokenCounter
 from docchat_core.tracing import trace
+from docchat_core.usage import cost_usd
 from langchain.agents.structured_output import StructuredOutputError
 from langchain_core.messages import HumanMessage
 from langchain_core.runnables import RunnableConfig
@@ -312,19 +313,12 @@ class Runs:
         )
 
     def _usage(self, counter: TokenCounter, started: float) -> Usage:
-        settings = self.settings
-        new_input = counter.input_tokens - counter.cached_input_tokens
-        cost = (
-            new_input * settings.model_input_price
-            + counter.cached_input_tokens * settings.model_cached_input_price
-            + counter.output_tokens * settings.model_output_price
-        )
         return Usage(
             model_calls=counter.calls,
             input_tokens=counter.input_tokens,
             cached_input_tokens=counter.cached_input_tokens,
             output_tokens=counter.output_tokens,
-            cost_usd=cost / 1_000_000,
+            cost_usd=cost_usd(counter, self.settings),
             duration_ms=round((time.monotonic() - started) * 1000),
         )
 

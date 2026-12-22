@@ -14,7 +14,7 @@ Phases 1 to 6 form the **baseline**: upload a document, ask a question, get a ve
 | 6 | Evaluation | Automated pass/fail report. **Baseline complete** | Done |
 | 7 | Backend additions | Guardrail, charts, limits, better handling of poor scans and figures | Done |
 | 8 | MCP and sign-in | Tools behind MCP, with Keycloak OAuth and roles | Done; evaluation not rerun behind MCP |
-| 9 | Frontend | Document library and split-screen chat | |
+| 9 | Frontend | Document library and split-screen chat | Done |
 | 10 | Scale and hosting | Measured scaling behaviour and a deployment | |
 
 ## Rules for every phase
@@ -309,6 +309,7 @@ Fixes agreed from the phase 6 baseline:
 - Viewer: PDF rendering for PDFs, page images for HTML.
 - Charts, refusals, partial failures, limits and reconnecting all have designed states.
 - Keyboard use, readable contrast and small screens are checked.
+- Added after review: the vision model reads regions only when the user asks, with the cost shown first and recorded after; users take turns in the parsing queue; a parser process uses two threads and more processes can be added; pages are embedded while later pages are parsed.
 
 **Done when** the full journey is run in a real browser for a PDF, a scan and an HTML file, including a failed page and a refused question.
 

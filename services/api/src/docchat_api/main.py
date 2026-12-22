@@ -12,6 +12,7 @@ from fastapi import FastAPI
 from redis.asyncio import Redis
 
 from docchat_api.ai import AiClient
+from docchat_api.openapi import describe
 from docchat_api.resources import Resources
 from docchat_api.routes import conversations, documents, health, search
 from docchat_api.settings import ApiSettings
@@ -66,4 +67,5 @@ def create_app(settings: ApiSettings | None = None) -> FastAPI:
     app.include_router(documents.router)
     app.include_router(search.router)
     app.include_router(conversations.router)
+    app.openapi = lambda: describe(app)  # type: ignore[method-assign]
     return app

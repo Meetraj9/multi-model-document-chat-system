@@ -51,7 +51,7 @@ async def _maintain(ingestion: Ingestion) -> None:
 
 def _model(redis: Redis) -> tuple[ChatOpenAI, SharedRateLimiter] | None:
     if settings.openai_api_key is None:
-        logger.warning("No model key is set, so figures, poor scans and details are not read")
+        logger.warning("No model key is set, so details and requested regions are not read")
         return None
     limiter = SharedRateLimiter(
         redis,
@@ -153,3 +153,9 @@ async def build_tables(document_id: UUID, context: Annotated[Context, TaskiqDepe
 async def index_document(document_id: UUID, context: Annotated[Context, TaskiqDepends()]) -> None:
     with _traced(TaskName.INDEX_DOCUMENT, document_id, context):
         await context.state.ingestion.index_document(document_id)
+
+
+@broker.task(task_name=TaskName.READ_REGIONS)
+async def read_regions(document_id: UUID, context: Annotated[Context, TaskiqDepends()]) -> None:
+    with _traced(TaskName.READ_REGIONS, document_id, context):
+        await context.state.ingestion.read_regions(document_id)
