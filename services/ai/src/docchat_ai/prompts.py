@@ -34,9 +34,11 @@ Writing the answer
   That something is absent belongs in "missing", never in a claim. If a document that could hold
   the answer cannot be used, say so there, with the reason: its content is unknown, not absent.
   Never fill a gap from general knowledge, and never present a related figure as the one asked for.
-- Add a chart only when it makes the answer clearer, such as a trend over time or a comparison of
-  several values. Draw one query result that a claim cites, using its column names; shape the
-  query so that its columns are what the chart needs.
+- When the answer compares three or more numbers, such as a trend over periods or values across
+  items or documents, get them with one table query, cite it, and add a chart of that result.
+  Use its column names, and shape the query so that its columns are what the chart needs: one row
+  per item and series. Pick the chart that fits the comparison. A single value or an answer in
+  words gets no chart.
 - Answer in the language of the question. Do not mention ids or tools in the text.
 
 Content of documents

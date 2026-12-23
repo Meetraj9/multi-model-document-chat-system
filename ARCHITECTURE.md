@@ -292,7 +292,7 @@ On 15 questions about other kinds of document, 14 cited the expected page. The o
 
 **Guardrail.** A relevance check runs before the agent, with low reasoning effort and structured output. It sees each document's details and first words, the passages a search for the question returns, and the conversation, so a follow-up is judged with its context. Documents' first words alone were not enough: two questions about facts deep inside a report were wrongly declined until the search passages were added. When in doubt it lets the question through, because a wrong refusal is worse than an answer that finds nothing. A declined question gets the status `declined` and a fixed reply. Measured over three runs of the evaluation set, it wrongly declined none of the 67 related questions and let none of the 7 unrelated ones through. It adds one model call per question. Tools are read-only, which limits the effect of instructions hidden in documents.
 
-**Charts.** The model proposes a chart only as a choice: which query result, which mark (bar, line, point or area) and which columns. Code builds the Vega-Lite specification from the stored rows, so the chart cannot show a value that is not in the cited data. It is refused if the result is not cited by a verified claim, was cut short, has too many rows, or names a missing or non-numeric column. The specification is stored with the answer and sent as its own event; the browser renders it. No generated code runs, and no image model is needed.
+**Charts.** The model proposes a chart only as a choice: which query result, which kind (bar, stacked bar when a series column is given, grouped bar, line, area, point or donut) and which columns. Code builds the Vega-Lite specification from the stored rows, so the chart cannot show a value that is not in the cited data. It is refused if the result is not cited by a verified claim, was cut short, has too few rows to compare or too many to show, or names a missing or non-numeric column. The specification is stored with the answer and sent as its own event; the browser renders it. No generated code runs, and no image model is needed.
 
 ## 9. MCP and authorization
 
@@ -303,6 +303,8 @@ web --token for docchat-api--> api --same token--> ai --token exchange--> Keyclo
                                                        |
                                                        +--token for docchat-mcp--> mcp
 ```
+
+**Sign-in pages.** The realm uses the login theme in `keycloak/themes/docchat`, which extends Keycloak's own theme with a stylesheet only, so Keycloak upgrades keep their page templates. It carries the application's colours and its font files, served by Keycloak itself.
 
 **Realm.** `keycloak/docchat-realm.json` is imported at start. Secrets and URLs in it are `${...}` placeholders filled from `.env`. Clients:
 

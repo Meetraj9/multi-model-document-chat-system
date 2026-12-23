@@ -1,6 +1,9 @@
 {
   "realm": "docchat",
   "enabled": true,
+  "displayName": "Document chat",
+  "displayNameHtml": "Document <span class=\"dc-marker\">chat</span>",
+  "loginTheme": "docchat",
   "sslRequired": "external",
   "registrationAllowed": false,
   "loginWithEmailAllowed": true,

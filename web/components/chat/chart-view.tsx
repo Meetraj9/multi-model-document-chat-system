@@ -8,16 +8,32 @@ import type { Chart } from "@/lib/api/types"
 // Below this width the legend goes under the chart, so the plot keeps its width.
 const NARROW = 480
 
-// The caption above the chart carries its title, and text follows the page's font and colour.
+// The caption above the chart carries its title. Marks, text and grid take the page's chart colours and
+// fonts, so the first series leads in the highlighter tone and the rest sit in quiet greys.
 function themed(spec: Chart["spec"], element: HTMLElement): Record<string, unknown> {
   const style = getComputedStyle(element)
-  const text = { labelColor: style.color, titleColor: style.color, labelFont: style.fontFamily, titleFont: style.fontFamily }
+  const token = (name: string) => style.getPropertyValue(name).trim()
+  const series = [1, 2, 3, 4, 5].map((index) => token(`--chart-${index}`))
+  const muted = token("--muted-foreground")
+  const mono = token("--font-mono") || style.fontFamily
+  const text = { labelColor: muted, titleColor: style.color, labelFont: mono, titleFont: style.fontFamily, titleFontWeight: 500 }
   const config = (spec.config ?? {}) as Record<string, unknown>
   return {
     ...spec,
     title: undefined,
     width: "container",
-    config: { ...config, font: style.fontFamily, axis: { ...text, ...(config.axis as object) }, legend: { ...text, orient: element.clientWidth < NARROW ? "bottom" : "right", ...(config.legend as object) } },
+    config: {
+      ...config,
+      font: style.fontFamily,
+      background: "transparent",
+      view: { stroke: null },
+      range: { category: series },
+      mark: { color: series[0] },
+      arc: { stroke: token("--card"), strokeWidth: 2 },
+      line: { strokeWidth: 2 },
+      axis: { ...text, gridColor: token("--border"), domain: false, tickColor: token("--border"), ...(config.axis as object) },
+      legend: { ...text, orient: element.clientWidth < NARROW ? "bottom" : "right", ...(config.legend as object) },
+    },
   }
 }
 
@@ -44,7 +60,7 @@ export function ChartView({ chart }: { chart: Chart }) {
   }, [chart])
 
   return (
-    <figure className="flex flex-col gap-2 rounded-md border p-3">
+    <figure className="flex flex-col gap-4 rounded-xl border bg-card p-4">
       <figcaption className="text-sm font-medium">{chart.title}</figcaption>
       {error ? (
         <Alert variant="destructive">

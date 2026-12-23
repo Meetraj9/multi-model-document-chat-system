@@ -15,7 +15,7 @@ Phases 1 to 6 form the **baseline**: upload a document, ask a question, get a ve
 | 7 | Backend additions | Guardrail, charts, limits, better handling of poor scans and figures | Done |
 | 8 | MCP and sign-in | Tools behind MCP, with Keycloak OAuth and roles | Done; evaluation not rerun behind MCP |
 | 9 | Frontend | Document library and split-screen chat | Done |
-| 10 | Scale and hosting | Measured scaling behaviour and a deployment | |
+| 10 | Scale and hosting | Measured scaling behaviour and a deployment | Not started; the application runs locally with Docker Compose |
 
 ## Rules for every phase
 

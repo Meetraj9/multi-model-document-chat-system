@@ -7,8 +7,8 @@ import {
   FileSearchIcon,
   FileTextIcon,
   ListChecksIcon,
+  MessageSquareTextIcon,
   SearchIcon,
-  SparklesIcon,
   TableIcon,
   WifiOffIcon,
 } from "lucide-react"
@@ -34,7 +34,7 @@ import type { AnswerStage, Chart, Citation, Claim, Message, QueryResult } from "
 export type OpenCitation = (citation: Citation) => void
 
 const STAGES: Record<AnswerStage, { label: string; icon: typeof SearchIcon }> = {
-  thinking: { label: "Thinking", icon: SparklesIcon },
+  thinking: { label: "Reading the question", icon: MessageSquareTextIcon },
   searching: { label: "Searching your documents", icon: SearchIcon },
   reading: { label: "Reading pages", icon: BookOpenIcon },
   calculating: { label: "Calculating from tables", icon: CalculatorIcon },
@@ -61,8 +61,8 @@ function pagesOf(citation: Citation): string {
 function ResultTable({ result }: { result: QueryResult }) {
   return (
     <div className="flex flex-col gap-2">
-      <pre className="overflow-x-auto rounded-md bg-muted p-2 font-mono text-xs">{result.sql}</pre>
-      <div className="max-h-64 overflow-auto rounded-md border">
+      <pre className="overflow-x-auto rounded-lg bg-muted p-3 font-mono text-xs">{result.sql}</pre>
+      <div className="max-h-64 overflow-auto rounded-lg border bg-card">
         <Table>
           <TableHeader>
             <TableRow>
@@ -89,26 +89,37 @@ function ResultTable({ result }: { result: QueryResult }) {
   )
 }
 
+function CitationNumber({ number }: { number: number }) {
+  return (
+    <span className="inline-flex h-5 min-w-5 items-center justify-center rounded-sm bg-marker px-1 font-mono text-xs font-medium text-marker-foreground tabular-nums">
+      {number}
+    </span>
+  )
+}
+
 function CitationMark({ number, citation, onOpen }: { number: number; citation: Citation; onOpen: OpenCitation }) {
   const where = [citation.filename, pagesOf(citation)].filter(Boolean).join(", ")
   return (
     <HoverCard>
       <HoverCardTrigger
         render={
-          <Button
-            variant="secondary"
-            size="xs"
-            className="mx-0.5 h-5 min-w-5 px-1 align-baseline text-xs tabular-nums"
+          <button
+            type="button"
+            className="mx-0.5 rounded-sm align-[0.1em] outline-none transition-[filter] hover:brightness-95 focus-visible:ring-3 focus-visible:ring-ring/50"
             aria-label={`Source ${number}: ${where}`}
             onClick={() => onOpen(citation)}
           />
         }
       >
-        {number}
+        <CitationNumber number={number} />
       </HoverCardTrigger>
       <HoverCardContent className="flex w-80 flex-col gap-2">
-        <p className="text-xs font-medium">{where}</p>
-        {citation.quote && <blockquote className="border-l-2 pl-2 text-xs text-muted-foreground">{citation.quote}</blockquote>}
+        <p className="font-mono text-xs text-muted-foreground">{where}</p>
+        {citation.quote && (
+          <blockquote className="text-sm leading-relaxed">
+            <mark className="bg-marker/60 box-decoration-clone px-0.5 text-foreground">{citation.quote}</mark>
+          </blockquote>
+        )}
         {citation.result && <p className="text-xs text-muted-foreground">Calculated from a table. Open the sources to see the query.</p>}
       </HoverCardContent>
     </HoverCard>
@@ -117,7 +128,7 @@ function CitationMark({ number, citation, onOpen }: { number: number; citation: 
 
 function Claims({ claims, numbers, onOpen }: { claims: Claim[]; numbers: Map<string, number>; onOpen: OpenCitation }) {
   return (
-    <div className="flex flex-col gap-2 text-sm leading-relaxed">
+    <div className="flex flex-col gap-3 text-[15px] leading-7">
       {claims.map((claim, index) => (
         <p key={index}>
           {claim.text}
@@ -156,10 +167,11 @@ function Sources({ citations, numbers, onOpen }: { citations: Citation[]; number
                 <TraceIcon>
                   <Icon />
                 </TraceIcon>
-                <TraceTitle>
-                  {numbers.get(citationKey(citation))}. {citation.filename}
+                <TraceTitle className="flex items-center gap-2">
+                  <CitationNumber number={numbers.get(citationKey(citation)) ?? 0} />
+                  <span className="truncate">{citation.filename}</span>
                 </TraceTitle>
-                <TraceDescription>{pagesOf(citation)}</TraceDescription>
+                <TraceDescription className="font-mono text-xs">{pagesOf(citation)}</TraceDescription>
               </TraceLine>
             )
             if (citation.result) {
@@ -233,7 +245,7 @@ export function Answer({ message, live, onOpen }: { message: Message; live: Live
   const answering = live !== null && !live.error
 
   return (
-    <div className="flex flex-col gap-3">
+    <div className="flex flex-col gap-4">
       {answering && (
         <Trace aria-live="polite">
           <TraceLine status="running">

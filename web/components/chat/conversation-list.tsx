@@ -46,15 +46,15 @@ export function ConversationList({ activeId, onNavigate }: { activeId: string | 
   }
 
   return (
-    <nav aria-label="Conversations" className="flex min-h-0 flex-1 flex-col gap-2 p-2">
-      <Button variant="outline" nativeButton={false} render={<Link href="/chat" onClick={onNavigate} />}>
+    <nav aria-label="Conversations" className="flex min-h-0 flex-1 flex-col gap-4 p-3">
+      <Button variant="outline" className="bg-card" nativeButton={false} render={<Link href="/chat" onClick={onNavigate} />}>
         <PlusIcon data-icon="inline-start" />
         New conversation
       </Button>
       {conversations.isError && (
         <LoadError title="Conversations could not be loaded" error={conversations.error} onRetry={conversations.refetch} />
       )}
-      <ul className="flex min-h-0 flex-1 flex-col gap-1 overflow-y-auto">
+      <ul className="flex min-h-0 flex-1 flex-col gap-0.5 overflow-y-auto">
         {conversations.isPending &&
           [0, 1, 2].map((key) => (
             <li key={key}>
@@ -62,14 +62,14 @@ export function ConversationList({ activeId, onNavigate }: { activeId: string | 
             </li>
           ))}
         {conversations.data?.items.map((conversation) => (
-          <li key={conversation.id} className="group flex items-center gap-1">
+          <li key={conversation.id} className="group flex items-center gap-1 rounded-md transition-colors hover:bg-sidebar-accent has-aria-[current=page]:bg-sidebar-accent">
             <Link
               href={`/chat/${conversation.id}`}
               onClick={onNavigate}
               aria-current={conversation.id === activeId ? "page" : undefined}
               className={cn(
-                "min-w-0 flex-1 truncate rounded-md px-2 py-1.5 text-sm hover:bg-muted",
-                conversation.id === activeId && "bg-muted font-medium"
+                "min-w-0 flex-1 truncate rounded-md px-2 py-1.5 text-sm text-muted-foreground outline-none focus-visible:ring-3 focus-visible:ring-ring/50",
+                conversation.id === activeId && "font-medium text-foreground"
               )}
             >
               {conversation.title || "New conversation"}
@@ -77,6 +77,7 @@ export function ConversationList({ activeId, onNavigate }: { activeId: string | 
             <Button
               variant="ghost"
               size="icon-sm"
+              className="opacity-0 transition-opacity group-hover:opacity-100 focus-visible:opacity-100 max-md:opacity-100"
               aria-label={`Delete ${conversation.title || "conversation"}`}
               onClick={() => setDeleting(conversation)}
             >

@@ -162,7 +162,9 @@ async def _answer(
         response_format=ProviderStrategy(ProposedAnswer, strict=True),
     )
     question = str(history[-1].content)
-    charts = ChartRules(settings.chart_schema_url, settings.chart_max_points)
+    charts = ChartRules(
+        settings.chart_schema_url, settings.chart_min_points, settings.chart_max_points
+    )
 
     async def ask(messages: list[AnyMessage]) -> tuple[list[AnyMessage], CheckedAnswer]:
         # Steps are bounded by the number of model calls, not by the graph.

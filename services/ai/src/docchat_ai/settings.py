@@ -38,6 +38,7 @@ class AiSettings(CoreSettings):
     guard_passage_characters: int = 300
 
     chart_schema_url: str = "https://vega.github.io/schema/vega-lite/v6.json"
+    chart_min_points: int = 2
     chart_max_points: int = 500
 
     search_result_limit: int = 8

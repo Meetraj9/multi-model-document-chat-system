@@ -39,7 +39,7 @@ function summary(document: Document): string {
 
 function DocumentRow({ document }: { document: Document }) {
   return (
-    <Item variant="outline">
+    <Item variant="outline" className="bg-card">
       <ItemMedia variant="icon">
         <FileTextIcon />
       </ItemMedia>
@@ -49,7 +49,7 @@ function DocumentRow({ document }: { document: Document }) {
             {document.filename}
           </Link>
         </ItemTitle>
-        <ItemDescription>{summary(document)}</ItemDescription>
+        <ItemDescription className="font-mono text-xs tabular-nums">{summary(document)}</ItemDescription>
         {document.status === "failed" && document.error_message && (
           <ItemDescription className="text-destructive">{document.error_message}</ItemDescription>
         )}
@@ -68,10 +68,10 @@ export function LibraryView() {
   const ready = items.some((document) => document.status.startsWith("completed"))
 
   return (
-    <div className="mx-auto flex w-full max-w-4xl flex-col gap-6 overflow-y-auto p-4 sm:p-6">
+    <div className="mx-auto flex w-full max-w-7xl flex-col gap-8 overflow-y-auto px-4 py-6 sm:px-6 sm:py-8 lg:px-10">
       <div className="flex flex-wrap items-end justify-between gap-3">
         <div className="flex flex-col gap-1">
-          <h1 className="text-xl font-semibold tracking-tight">Library</h1>
+          <h1 className="text-2xl font-medium">Library</h1>
           <p className="text-sm text-muted-foreground">
             Add documents, follow their processing, then ask questions about them.
           </p>

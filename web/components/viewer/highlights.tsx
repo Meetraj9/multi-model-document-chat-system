@@ -16,7 +16,7 @@ export function Highlights({ regions }: { regions: Region[] }) {
         <div
           key={`${region.left}-${region.top}-${index}`}
           ref={index === 0 ? first : undefined}
-          className="absolute rounded-sm bg-primary/15 ring-2 ring-primary"
+          className="absolute rounded-xs bg-marker/50 mix-blend-multiply ring-1 ring-marker-edge"
           style={{
             left: `${region.left * 100}%`,
             top: `${region.top * 100}%`,

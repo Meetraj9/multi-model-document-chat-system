@@ -12,6 +12,14 @@ import {
 } from "@/components/ui/input-group"
 import { Spinner } from "@/components/ui/spinner"
 
+function Key({ children }: { children: React.ReactNode }) {
+  return (
+    <kbd className="inline-flex h-5 items-center rounded-sm border bg-background px-1.5 font-mono text-[11px] text-muted-foreground">
+      {children}
+    </kbd>
+  )
+}
+
 export function Composer({
   onAsk,
   onStop,
@@ -40,7 +48,7 @@ export function Composer({
         void submit()
       }}
     >
-      <InputGroup>
+      <InputGroup className="bg-card shadow-[0_8px_24px_rgb(28_27_25/0.06)]">
         <InputGroupTextarea
           value={question}
           maxLength={maxLength}
@@ -57,7 +65,10 @@ export function Composer({
           className="max-h-48"
         />
         <InputGroupAddon align="block-end">
-          <InputGroupText className="text-xs">Enter to send, Shift+Enter for a new line</InputGroupText>
+          <InputGroupText className="hidden gap-1 text-xs sm:flex">
+            <Key>Enter</Key> to send, <Key>Shift</Key>
+            <Key>Enter</Key> for a new line
+          </InputGroupText>
           {answering ? (
             <InputGroupButton variant="outline" size="icon-sm" className="ml-auto" aria-label="Stop answering" onClick={onStop}>
               <SquareIcon />

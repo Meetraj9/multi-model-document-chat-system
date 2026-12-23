@@ -23,7 +23,7 @@ from docchat_core.tables import ColumnKind, TableColumn, TablePlace, TableValue
 
 DOCUMENT = uuid4()
 QUESTION = "How did output change between 2023 and 2024?"
-RULES = ChartRules("https://example.org/vega-lite.json", max_points=50)
+RULES = ChartRules("https://example.org/vega-lite.json", min_points=2, max_points=50)
 
 
 def region(top: float) -> Region:

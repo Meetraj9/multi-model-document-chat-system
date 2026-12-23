@@ -12,6 +12,7 @@ from docchat_ai.schemas import ProposedChart
 @dataclass(frozen=True)
 class ChartRules:
     schema_url: str
+    min_points: int
     max_points: int
 
 
@@ -26,6 +27,8 @@ def build_chart(
     result = source.result
     if result.truncated:
         raise CitationError(f"{proposed.source} was cut off, so a chart would leave rows out")
+    if len(result.rows) < rules.min_points:
+        raise CitationError(f"{proposed.source} has too few rows to compare in a chart")
     if len(result.rows) > rules.max_points:
         raise CitationError(f"{proposed.source} has more rows than a chart can show")
     named = [proposed.x, proposed.y, *([proposed.color] if proposed.color else [])]
@@ -38,6 +41,15 @@ def build_chart(
 
 def _spec(proposed: ProposedChart, result: QueryResult, schema_url: str) -> dict[str, Any]:
     values = [dict(zip(result.columns, row, strict=True)) for row in result.rows]
+    header = {"$schema": schema_url, "title": proposed.title, "data": {"values": values}}
+    if proposed.mark == "donut":
+        return header | {
+            "mark": {"type": "arc", "innerRadius": 60, "tooltip": True},
+            "encoding": {
+                "theta": {"field": _field(proposed.y), "type": "quantitative", "title": proposed.y},
+                "color": {"field": _field(proposed.x), "type": "nominal", "title": proposed.x},
+            },
+        }
     numeric_x = _numeric(result, proposed.x)
     x_type = (
         "quantitative"
@@ -56,13 +68,10 @@ def _spec(proposed: ProposedChart, result: QueryResult, schema_url: str) -> dict
             "type": "nominal",
             "title": proposed.color,
         }
-    return {
-        "$schema": schema_url,
-        "title": proposed.title,
-        "data": {"values": values},
-        "mark": {"type": proposed.mark, "tooltip": True},
-        "encoding": encoding,
-    }
+        if proposed.mark == "grouped_bar":
+            encoding["xOffset"] = {"field": _field(proposed.color), "type": "nominal"}
+    mark = "bar" if proposed.mark == "grouped_bar" else proposed.mark
+    return header | {"mark": {"type": mark, "tooltip": True}, "encoding": encoding}
 
 
 def _numeric(result: QueryResult, column: str) -> bool:

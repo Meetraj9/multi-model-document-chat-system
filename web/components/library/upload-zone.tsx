@@ -69,8 +69,8 @@ export function UploadZone() {
           accept(event.dataTransfer.files)
         }}
         className={cn(
-          "flex flex-col items-center gap-3 rounded-lg border border-dashed p-6 text-center",
-          dragging && "border-primary bg-muted"
+          "flex flex-col items-center gap-3 rounded-xl border border-dashed border-input bg-card p-8 text-center transition-colors",
+          dragging && "border-marker-edge bg-marker/15"
         )}
       >
         <FileUpIcon className="text-muted-foreground" aria-hidden />

@@ -42,10 +42,10 @@ import {
 import { DOCUMENT_EVENTS, useEventStream } from "@/lib/api/stream"
 import type { Document, DocumentStreamEvent, Page, Region } from "@/lib/api/types"
 
-const SEVERITY: Record<string, "destructive" | "outline" | "secondary"> = {
-  error: "destructive",
-  warning: "outline",
-  info: "secondary",
+const SEVERITY: Record<string, { variant: "destructive" | "outline" | "secondary"; label: string }> = {
+  error: { variant: "destructive", label: "Error" },
+  warning: { variant: "outline", label: "Warning" },
+  info: { variant: "secondary", label: "Note" },
 }
 
 function useLiveProgress(document: Document | undefined) {
@@ -119,7 +119,7 @@ export function DocumentView({ id }: { id: string }) {
 
   if (document.isError) {
     return (
-      <div className="mx-auto w-full max-w-4xl p-6">
+      <div className="mx-auto w-full max-w-7xl px-4 py-6 sm:px-6 lg:px-10">
         <Alert variant="destructive">
           <AlertTitle>The document could not be loaded</AlertTitle>
           <AlertDescription>{document.error.message}</AlertDescription>
@@ -132,14 +132,14 @@ export function DocumentView({ id }: { id: string }) {
   const processing = !FINAL_STATUSES.includes(current.status)
 
   return (
-    <div className="mx-auto flex min-h-0 w-full max-w-6xl flex-1 flex-col gap-4 p-4 sm:p-6">
+    <div className="mx-auto flex min-h-0 w-full max-w-[1600px] flex-1 flex-col gap-4 px-4 py-6 sm:px-6 lg:px-10">
       <div className="flex flex-wrap items-start gap-3">
         <Button variant="ghost" size="icon" aria-label="Back to the library" nativeButton={false} render={<Link href="/" />}>
           <ArrowLeftIcon />
         </Button>
         <div className="flex min-w-56 flex-1 flex-col gap-1">
-          <h1 className="truncate text-xl font-semibold tracking-tight">{current.filename}</h1>
-          <p className="text-sm text-muted-foreground">
+          <h1 className="truncate text-2xl font-medium">{current.filename}</h1>
+          <p className="font-mono text-xs text-muted-foreground tabular-nums">
             {[
               current.page_count !== null && countPages(current.page_count),
               formatBytes(current.size_bytes),
@@ -189,7 +189,7 @@ export function DocumentView({ id }: { id: string }) {
           <TabsTrigger value="issues">Issues {issues.data?.length ? `(${issues.data.length})` : ""}</TabsTrigger>
         </TabsList>
 
-        <TabsContent value="pages" className="flex min-h-[60svh] flex-col rounded-md border">
+        <TabsContent value="pages" className="flex min-h-[60svh] flex-col overflow-hidden rounded-xl border bg-card">
           {pages.isError ? (
             <div className="p-3">
               <LoadError title="The pages could not be loaded" error={pages.error} onRetry={pages.refetch} />
@@ -300,7 +300,9 @@ export function DocumentView({ id }: { id: string }) {
                 <Item key={index} variant="outline" size="sm">
                   <ItemContent>
                     <ItemTitle>
-                      <Badge variant={SEVERITY[issue.severity] ?? "outline"}>{issue.severity}</Badge>
+                      <Badge variant={SEVERITY[issue.severity]?.variant ?? "outline"}>
+                        {SEVERITY[issue.severity]?.label ?? issue.severity}
+                      </Badge>
                       {issue.message}
                     </ItemTitle>
                   </ItemContent>

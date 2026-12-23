@@ -33,9 +33,9 @@ function initials(name: string): string {
 export function AppHeader({ name }: { name: string }) {
   const path = usePathname()
   return (
-    <header className="flex h-14 shrink-0 items-center gap-2 border-b px-3 sm:px-4">
-      <Link href="/" className="mr-2 font-semibold tracking-tight">
-        Document chat
+    <header className="flex h-14 shrink-0 items-center gap-4 border-b bg-card px-4 sm:px-6">
+      <Link href="/" className="text-[15px] font-medium">
+        Document <span className="rounded-sm bg-marker px-1 text-marker-foreground">chat</span>
       </Link>
       <nav aria-label="Main" className="flex items-center gap-1">
         {LINKS.map(({ href, label, icon: Icon, active }) => (

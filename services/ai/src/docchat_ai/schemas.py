@@ -19,10 +19,24 @@ class ProposedClaim(BaseModel):
 
 class ProposedChart(BaseModel):
     source: str = Field(description="Id of the query result to draw, such as Q2.")
-    mark: Literal["bar", "line", "point", "area"]
-    x: str = Field(description="Column of the query result for the horizontal axis.")
+    mark: Literal["bar", "grouped_bar", "line", "area", "point", "donut"] = Field(
+        description=(
+            "line or area for a trend over periods, bar for values across items, grouped_bar to "
+            "compare series side by side within each item, donut for the parts of one whole, "
+            "point for two measures against each other. bar with a color column stacks the series."
+        )
+    )
+    x: str = Field(
+        description=(
+            "Column naming each item, such as a period or a segment: the horizontal axis, or the "
+            "slices of a donut. The query returns one row per item and series, not one column "
+            "per item."
+        )
+    )
     y: str = Field(description="Column of the query result with the numbers to draw.")
-    color: str | None = Field(description="Column that splits the data into series, or null.")
+    color: str | None = Field(
+        description="Column that splits the data into series, or null. Not used by donut."
+    )
     title: str
 
 
@@ -33,8 +47,9 @@ class ProposedAnswer(BaseModel):
     )
     chart: ProposedChart | None = Field(
         description=(
-            "A chart of one query result that a claim cites, only when it makes the answer "
-            "clearer, such as a trend or a comparison of several values. Null otherwise."
+            "A chart of one query result that a claim cites. Give one whenever the claims "
+            "compare three or more numbers, such as a trend over periods or values across items. "
+            "Null otherwise."
         )
     )
     coverage: Coverage = Field(
